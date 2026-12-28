@@ -68,18 +68,15 @@ void main(){
   if(uMode==0){ // croissant body: opaque baked PBR, completely solid
     vec3 tc=texture(uAlbedo,vUV).rgb;
     vec3 om=texture(uORM,vUV).rgb;
-    vec3 albedo=pow(tc,vec3(1.35))*uTint.rgb*1.12;
-    // soften the single red UV seam stripe baked into the cylindrical unwrap
-    float seam=smoothstep(.12,.34,tc.r-tc.g);
-    albedo=mix(albedo,vec3(.66,.36,.13),seam*.62);
-    // UV cylindrical unwrap stretches one vertical stripe; even out extreme saturation
-    float sat=max(albedo.r,max(albedo.g,albedo.b))-min(albedo.r,min(albedo.g,albedo.b));
-    albedo=mix(albedo,vec3(dot(albedo,vec3(.333))),clamp(sat-.36,0.,.4)*.9);
+    vec3 albedo=pow(tc,vec3(1.12))*uTint.rgb*1.38;
+    // neutralize UV seam fringe to baked pastry tone
+    float seam=smoothstep(.16,.42,tc.r-tc.g*1.1);
+    albedo=mix(albedo,vec3(.72,.46,.22),seam*.85);
     if(uMat>0.5&&uMat<1.5) albedo=vec3(.16,.075,.045)*(.65+.35*tc.r);
     if(uMat>1.5&&uMat<2.5) albedo=mix(albedo,vec3(.92,.86,.80)*pow(albedo.r,0.35),.72);
     if(uMat>2.5) albedo=mix(albedo,vec3(.95,.28,.42)*pow(albedo.r,0.4),.78);
-    float rough=clamp((0.22+om.g*0.62)*uTint.a,.16,.95);
-    float ao=mix(.62,1.,om.r);
+    float rough=clamp((0.20+om.g*0.42)*uTint.a,.16,.78);
+    float ao=mix(.84,1.,om.r);
     float grain=noise(vRest*54.0);
     albedo*=1.0+(grain-.5)*.10;
     float NoL=dot(N,L);
@@ -93,11 +90,10 @@ void main(){
     vec3 F=F_Schlick(VoH,vec3(.04));
     float spec=D_GGX(NoH,a)*G_Schlick(NoV,wrap,a)/(4.*NoV*max(wrap,1e-3)+1e-4);
     vec3 specular=spec*F*vec3(1.08,1.05,1.0)*mix(.76,1.,ao);
-    vec3 iblSpec=envSpec(reflect(-V,N),rough)*F*(1.-rough*.6)*ao;
-    vec3 col=(diff+specular+iblSpec)*1.25;
-    col=mix(col,albedo*(0.58+wrap*1.05)*mix(.76,1.,ao),0.30);
+    vec3 iblSpec=envSpec(reflect(-V,N),rough)*F*(1.-rough*.45)*ao;
+    vec3 col=(diff+specular+iblSpec)*1.2;
     // baked albedo already contains studio shading; keep golden-brown pastry crisp
-    col=mix(col,albedo*pow(wrap,.7)*1.75,0.72);
+    col=mix(col,albedo*pow(wrap,.55)*1.78,0.62);
     // squeeze fracture lines
     float cr=noise(vRest*8.0)*.55+noise(vRest*20.0)*.30+noise(vRest*44.0)*.15;
     float crack=1.-smoothstep(.004,.018,abs(cr-(.5+fbm(vRest*7.0)*.08)));
@@ -105,7 +101,10 @@ void main(){
     if(uMat>1.5) crackActive*=0.15;
     col=mix(col,col*.35+vec3(.05,.02,.01),crack*crackActive*.55);
     col+=vec3(.14,.09,.05)*smoothstep(.25,.75,vStress)*.20;
-    frag=vec4(pow(aces(col*1.65),vec3(1.0/2.2)),1.);
+    // toasted-brown crust tone on darker baked areas, like the reference photo
+    float toast=smoothstep(.72,.22,dot(tc,vec3(.30,.59,.11)));
+    col=mix(col,col*vec3(.54,.30,.18),toast*.72);
+    frag=vec4(pow(aces(col*1.45),vec3(1.0/2.2)),1.);
     return;
   }
 
@@ -114,7 +113,7 @@ void main(){
     float wr=noise(p*6.0)*.6+noise(p*15.0)*.4;
     float crease=sin(p.x*15.0+wr*4.2)*sin(p.z*13.0+wr*3.4)+.45*sin(p.y*26.0+wr*5.0);
     float fold=abs(crease);
-    N=normalize(N + vec3(crease*.26, .08*wr, crease*.22));
+    N=normalize(N + vec3(crease*.06, .02*wr, crease*.05));
     float NoV=max(dot(N,V),1e-4), NoL=max(dot(N,L),0.);
     vec3 H=normalize(V+L);
     float F=.045+.955*pow(1.-NoV,5.);
@@ -122,21 +121,20 @@ void main(){
     vec3 behind=texture(uScene,suv).rgb;
     // LDPE haze: behind gets slightly desaturated + whitened, NOT a clear glass film
     vec3 slimeTint=mix(vec3(1.),uTint.rgb,uIdeal*.28*smoothstep(.42,.05,vWorld.y));
-    vec3 haze=mix(behind*slimeTint,vec3(.97,.97,.96),.10+.08*(1.-NoV));
-    float specOcc=mix(.45,1.,smoothstep(-.5,.6,crease));
-    vec3 col=haze*(.97+.03*NoV) + env*(.06+.24*F)*specOcc;
-    col+=vec3(1.,.99,.97)*pow(max(dot(N,H),0.),90.)*.30*specOcc;
-    // creases: thin white stress ridges + grey fold valleys, visible only on bag
-    col+=vec3(.14,.14,.14)*smoothstep(.62,.98,fold);
-    col-=vec3(.07,.07,.07)*smoothstep(.45,.98,-crease);
-    frag=vec4(pow(aces(col),vec3(1.0/2.2)),clamp(.13+.22*(1.-NoV)+.24*fold,.10,.62));
+    vec3 haze=mix(behind*slimeTint,vec3(.97,.97,.96),.04+.03*(1.-NoV));
+    float specOcc=mix(.55,1.,smoothstep(-.5,.6,crease));
+    vec3 col=haze*(.985+.015*NoV) + env*(.02+.09*F)*specOcc;
+    col+=vec3(1.,.99,.97)*pow(max(dot(N,H),0.),90.)*.10*specOcc;
+    // subtle LDPE crease highlights, never obscuring the pastry
+    col+=vec3(.05,.05,.05)*smoothstep(.70,.99,fold);
+    frag=vec4(pow(aces(col),vec3(1.0/2.2)),clamp(.035+.055*(1.-NoV)+.055*fold,.025,.20));
     return;
   }
 
   // white studio floor with soft shadow and subtle radial shading
   vec2 q=vWorld.xz;
   float d=length(q);
-  float shadow=1.-.20*exp(-d*d*1.1);
+  float shadow=1.-.24*exp(-d*d*1.4)-.08*exp(-pow(d-.45,2.)*8.);
   vec3 col=vec3(.97,.97,.96)*(envDiff(N)*.62+max(dot(N,L),0.)*.36)*shadow;
   frag=vec4(pow(aces(col),vec3(1.0/2.2)),1.);
 }
