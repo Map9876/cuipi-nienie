@@ -1,116 +1,364 @@
-// 啊捏 · Squish Lab — WebGL2 realtime squishy toy renderer
-// XPBD cage + skinning + thin-film pouch + slime + fracture + material presets
+// 啊捏 · Squish Lab — distinct squishy items in real crinkled bags + XPBD soft body
 import {XpbdCage} from './xpbd.js';
 import {VS, FS} from './renderer.js';
+import {ITEMS, buildItem, buildCage} from './items.js';
 
 const $ = id => document.getElementById(id);
 const canvas = $('gl');
 const gl = canvas.getContext('webgl2', {antialias:false, alpha:false, preserveDrawingBuffer:true});
-if (!gl) { document.body.innerHTML = '<h2 style="color:#fff;padding:40px">需要 WebGL2 浏览器（Chrome / Edge）</h2>'; throw new Error('no webgl2'); }
+if (!gl) { document.body.innerHTML = '<h2 style="padding:40px">需要 WebGL2 浏览器（Chrome / Edge）</h2>'; throw new Error('no webgl2'); }
 
-const MATERIAL_ORDER = ["croissant","chocolate","mochi","gummy"];
-const MATERIALS = {
-  croissant: {label:'牛角包 · 酥皮', roughness:1.0, tint:[1,1,1], compliance:3.0e-5, plasticity:0.015, pouch:true, slimeRGB:[0.92,0.55,0.22], ideal:0.9, sound:'crisp'},
-  chocolate: {label:'仿巧克力 · 脆壳', roughness:0.72, tint:[0.46,0.27,0.18], compliance:8e-6, plasticity:0.045, pouch:true, slimeRGB:[0.24,0.10,0.06], ideal:0.35, sound:'snap'},
-  mochi:     {label:'麻薯 · 软糯', roughness:1.25, tint:[0.98,0.91,0.86], compliance:9e-5, plasticity:0.002, pouch:true, slimeRGB:[0.95,0.90,0.84], ideal:0.65, sound:'squish'},
-  gummy:     {label:'软糖 · 弹胶', roughness:0.55, tint:[0.92,0.28,0.42], compliance:2.2e-5, plasticity:0.0, pouch:false, slimeRGB:[1.0,0.32,0.46], ideal:0.4, sound:'boing'},
-};
-let matKey = 'croissant';
-let rig, cage, mesh, pouch, pouchVao, pouchCount;
-let program, sceneTex, sceneFbo, sceneDepth, quadVao;
-let camera = {yaw:0.38, pitch:0.42, dist:1.85, target:[0,0.20,0]};
-let pointer = {down:false, x:0, y:0, wx:0, wy:0, wz:0, squeeze:0, pinch:0};
-let damage = 0, slimeAmt = 0.35, pouchOn = true, slimeOn = true, showWire = false;
-let frame = 0, fps = 0, lastT = performance.now();
+let itemIdx=0, cage=null, active=null, pouch=null, program, sceneTex, sceneFbo, sceneDepth;
+let camera={yaw:0.0, pitch:0.06, dist:1.65, target:[0,0.25,0]};
+let pointer={down:false, x:0, y:0, wx:0, wy:0, wz:0, squeeze:0};
+let damage=0, pouchOn=true, fillOn=true;
+let fps=0, lastT=performance.now(), frame=0;
+const uniformsCache=new Map();
 
-function compile(type, src) {
-  const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
-  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)+'\n'+src.slice(0,500));
+function compile(type,src){
+  const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s)+'\n'+src.slice(0,400));
   return s;
 }
 function makeProgram(vs,fs){
-  const p=gl.createProgram(); gl.attachShader(p,compile(gl.VERTEX_SHADER,vs)); gl.attachShader(p,compile(gl.FRAGMENT_SHADER,fs)); gl.linkProgram(p);
-  if(!gl.getProgramParameter(p,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const p=gl.createProgram();gl.attachShader(p,compile(gl.VERTEX_SHADER,vs));gl.attachShader(p,compile(gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
   return p;
 }
-const mat4 = {
+const mat4={
   ident:()=>new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
-  mul(a,b){ const o=new Float32Array(16);
-    for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;} return o; },
-  perspective(fov,asp,n,f){ const t=1/Math.tan(fov/2),o=new Float32Array(16);
-    o[0]=t/asp;o[5]=t;o[10]=(f+n)/(n-f);o[11]=-1;o[14]=2*f*n/(n-f);return o; },
+  mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;},
+  perspective(fov,asp,n,f){const t=1/Math.tan(fov/2),o=new Float32Array(16);o[0]=t/asp;o[5]=t;o[10]=(f+n)/(n-f);o[11]=-1;o[14]=2*f*n/(n-f);return o;},
   lookAt(e,c,u){
-    const z=[e[0]-c[0],e[1]-c[1],e[2]-c[2]]; let l=Math.hypot(...z); z[0]/=l;z[1]/=l;z[2]/=l;
-    let x=[u[1]*z[2]-u[2]*z[1],u[2]*z[0]-u[0]*z[2],u[0]*z[1]-u[1]*z[0]]; l=Math.hypot(...x); x[0]/=l;x[1]/=l;x[2]/=l;
+    const z=[e[0]-c[0],e[1]-c[1],e[2]-c[2]];let l=Math.hypot(...z);z[0]/=l;z[1]/=l;z[2]/=l;
+    let x=[u[1]*z[2]-u[2]*z[1],u[2]*z[0]-u[0]*z[2],u[0]*z[1]-u[1]*z[0]];l=Math.hypot(...x);x[0]/=l;x[1]/=l;x[2]/=l;
     const y=[z[1]*x[2]-z[2]*x[1],z[2]*x[0]-z[0]*x[2],z[0]*x[1]-z[1]*x[0]];
     return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
       -(x[0]*e[0]+x[1]*e[1]+x[2]*e[2]),-(y[0]*e[0]+y[1]*e[1]+y[2]*e[2]),-(z[0]*e[0]+z[1]*e[1]+z[2]*e[2]),1]);
   }
 };
 
-async function loadRig(){
-  const manifest=await (await fetch('assets/croissant.json')).json();
-  const buf=await (await fetch('assets/croissant.bin')).arrayBuffer();
+// Real closed pillow-shaped LDPE pouch: front+back bulging faces, side walls, top crimp, bottom weld.
+function buildPouch(bounds,item){
+  const [minX,maxX,minY,maxY,minZ,maxZ]=bounds;
+  const cx=(minX+maxX)/2, cy=(minY+maxY)/2, cz=(minZ+maxZ)/2;
+  const halfW=(maxX-minX)/2+0.105, halfH=(maxY-minY)/2+0.145;
+  const depth=(maxZ-minZ)/2+0.075;
+  const N=24;
+  const V=[],Nrm=[],F=[],UV=[],C=[],CR=[];
+  const add=(x,y,z,u,v)=>{V.push(x,y,z);UV.push(u,v);Nrm.push(0,0,0);C.push(.97,.97,.96);CR.push(.12,.0,0);return V.length/3-1;};
+  const sq=t=>Math.sign(t)*Math.pow(Math.abs(t),0.78);
+  const crinkle=(u,v)=>0.009*Math.sin(u*11+v*7)+0.006*Math.sin(u*19-v*13)+0.004*Math.sin(v*23+u*5);
+  const face=(sign)=>{
+    const g=[];
+    for(let j=0;j<=N;j++)for(let i=0;i<=N;i++){
+      const u=i/N*2-1, v=j/N*2-1;
+      const edge=(1-Math.pow(Math.abs(u),6))*(1-Math.pow(Math.abs(v),6));
+      const bulge=Math.pow(Math.max(0,edge),0.28)*depth;
+      g.push(add(cx+sq(u)*halfW, cy+sq(v)*halfH, cz+sign*(bulge+0.012)+crinkle(u,v), i/N, j/N));
+    }
+    return g;
+  };
+  const front=face(1), back=face(-1);
+  const idx=(g,i,j)=>g[j*(N+1)+i];
+  for(let j=0;j<N;j++)for(let i=0;i<N;i++){
+    F.push(idx(front,i,j),idx(front,i+1,j),idx(front,i+1,j+1), idx(front,i,j),idx(front,i+1,j+1),idx(front,i,j+1));
+    F.push(idx(back,i,j),idx(back,i+1,j+1),idx(back,i+1,j), idx(back,i,j),idx(back,i,j+1),idx(back,i+1,j+1));
+  }
+  const stitch=(a,b,flip)=>{
+    for(let i=0;i<N;i++){
+      const a0=idx(a,i,0),a1=idx(a,i+1,0),b0=idx(b,i,0),b1=idx(b,i+1,0);
+      if(flip)F.push(a0,b0,b1,a0,b1,a1);else F.push(a0,b1,b0,a0,a1,b1);
+      const a2=idx(a,i,N),a3=idx(a,i+1,N),b2=idx(b,i,N),b3=idx(b,i+1,N);
+      if(flip)F.push(a2,a3,b3,a2,b3,b2);else F.push(a2,b3,a3,a2,b2,b3);
+    }
+    for(let j=0;j<N;j++){
+      const a0=idx(a,0,j),a1=idx(a,0,j+1),b0=idx(b,0,j),b1=idx(b,0,j+1);
+      if(flip)F.push(a0,a1,b1,a0,b1,b0);else F.push(a0,b1,a1,a0,b0,b1);
+      const a2=idx(a,N,j),a3=idx(a,N,j+1),b2=idx(b,N,j),b3=idx(b,N,j+1);
+      if(flip)F.push(a2,b2,b3,a2,b3,a3);else F.push(a2,b3,b2,a2,a3,b3);
+    }
+  };
+  stitch(front,back,false);
+  // sealed top crimp fin and bottom weld lip
+  const crimpTop=[],crimpBot=[];
+  for(let i=0;i<=N;i++){
+    const u=i/N*2-1;
+    crimpTop.push(add(cx+sq(u)*halfW*1.02, cy+halfH+0.045+0.004*Math.sin(u*13), cz, i/N,1));
+    crimpBot.push(add(cx+sq(u)*halfW*0.98, cy-halfH-0.018, cz, i/N,0));
+  }
+  for(let i=0;i<N;i++){
+    const f0=idx(front,i,N),f1=idx(front,i+1,N),b0=idx(back,i,N),b1=idx(back,i+1,N);
+    F.push(f0,f1,crimpTop[i+1],f0,crimpTop[i+1],crimpTop[i]);
+    F.push(b1,b0,crimpTop[i],b1,crimpTop[i],crimpTop[i+1]);
+    const g0=idx(front,i,0),g1=idx(front,i+1,0),h0=idx(back,i,0),h1=idx(back,i+1,0);
+    F.push(g1,g0,crimpBot[i],g1,crimpBot[i],crimpBot[i+1]);
+    F.push(h0,h1,crimpBot[i+1],h0,crimpBot[i+1],crimpBot[i]);
+  }
+  for(let f=0;f<F.length;f+=3){
+    const a=F[f]*3,b=F[f+1]*3,c=F[f+2]*3;
+    const ux=V[b]-V[a],uy=V[b+1]-V[a+1],uz=V[b+2]-V[a+2];
+    const vx=V[c]-V[a],vy=V[c+1]-V[a+1],vz=V[c+2]-V[a+2];
+    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+    for(const o of [a,b,c]){Nrm[o]+=nx;Nrm[o+1]+=ny;Nrm[o+2]+=nz;}
+  }
+  for(let i=0;i<Nrm.length;i+=3){const l=Math.hypot(Nrm[i],Nrm[i+1],Nrm[i+2])||1;Nrm[i]/=l;Nrm[i+1]/=l;Nrm[i+2]/=l;}
+  const map=new Uint16Array(V.length/3);
+  for(let i=0;i<map.length;i++){
+    let best=0,bd=1e9;
+    for(let j=0;j<cage.pos.length;j+=3){
+      const dx=V[i*3]-cage.pos[j],dy=V[i*3+1]-cage.pos[j+1],dz=V[i*3+2]-cage.pos[j+2];
+      const d=dx*dx+dy*dy+dz*dz;
+      if(d<bd){bd=d;best=j/3;}
+    }
+    map[i]=best;
+  }
+  return {V:new Float32Array(V),N:new Float32Array(Nrm),F:new Uint32Array(F),UV:new Float32Array(UV),C:new Float32Array(C),CR:new Float32Array(CR),map};
+}
+
+function makeVao(geo,dynamic){
+  const dyn=new Float32Array(geo.V.length/3*13);
+  for(let i=0;i<geo.V.length/3;i++){
+    dyn[i*13]=geo.V[i*3];dyn[i*13+1]=geo.V[i*3+1];dyn[i*13+2]=geo.V[i*3+2];
+    dyn[i*13+3]=geo.N[i*3];dyn[i*13+4]=geo.N[i*3+1];dyn[i*13+5]=geo.N[i*3+2];
+    dyn[i*13+6]=geo.UV[i*2];dyn[i*13+7]=geo.UV[i*2+1];
+    dyn[i*13+8]=geo.C[i*3];dyn[i*13+9]=geo.C[i*3+1];dyn[i*13+10]=geo.C[i*3+2];
+    dyn[i*13+11]=geo.CR[i*3];dyn[i*13+12]=geo.CR[i*3+1];
+  }
+  const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+  const vbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vbo);
+  gl.bufferData(gl.ARRAY_BUFFER,dyn.byteLength,dynamic?gl.DYNAMIC_DRAW:gl.STATIC_DRAW);
+  gl.bufferSubData(gl.ARRAY_BUFFER,0,dyn);
+  const stride=52;
+  for(let a=0;a<5;a++)gl.enableVertexAttribArray(a);
+  gl.vertexAttribPointer(0,3,gl.FLOAT,false,stride,0);
+  gl.vertexAttribPointer(1,3,gl.FLOAT,false,stride,12);
+  gl.vertexAttribPointer(2,2,gl.FLOAT,false,stride,24);
+  gl.vertexAttribPointer(3,3,gl.FLOAT,false,stride,32);
+  gl.vertexAttribPointer(4,2,gl.FLOAT,false,stride,44);
+  const ebo=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ebo);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,geo.F,gl.STATIC_DRAW);
+  return {vao,vbo,ebo,dyn,count:geo.F.length,geo};
+}
+
+// gooey filling blob: squashed sphere that oozes out of the cracks when squeezed
+function makeFilling(){
+  const nu=28,nv=20,V=[],N=[],F=[],UV=[],C=[],CR=[];
+  for(let j=0;j<=nv;j++)for(let i=0;i<=nu;i++){
+    const th=i/nu*Math.PI*2,ph=j/nv*Math.PI;
+    const sp=Math.sin(ph),cp=Math.cos(ph);
+    V.push(sp*Math.cos(th)*0.16, 0.21+cp*0.13, 0.12+sp*Math.sin(th)*0.09);
+    UV.push(i/nu,j/nv);N.push(sp*Math.cos(th),cp,sp*Math.sin(th));
+    C.push(1,.6,.2);CR.push(.2,.0,0);
+  }
+  const idx=(i,j)=>j*(nu+1)+i;
+  for(let j=0;j<nv;j++)for(let i=0;i<nu;i++){
+    const a=idx(i,j),b=idx(i+1,j),c=idx(i+1,j+1),d=idx(i,j+1);
+    F.push(a,b,c,a,c,d);
+  }
+  return {V:new Float32Array(V),N:new Float32Array(N),F:new Uint32Array(F),UV:new Float32Array(UV),C:new Float32Array(C),CR:new Float32Array(CR)};
+}
+
+async function loadCroissantFront(){
+  // Real croissant mesh baked from assets/croissant_front.bin + croissant_0.webp,
+  // with a crescent view: two laminated arms facing the camera.
+  const buf=await (await fetch('assets/croissant_front.bin')).arrayBuffer();
   const dv=new DataView(buf);
   const nv=dv.getUint32(0,true),nf=dv.getUint32(4,true),nc=dv.getUint32(8,true),ne=dv.getUint32(12,true),K=dv.getUint32(16,true);
   let o=20;
   const take=(ctor,count)=>{const a=new ctor(buf,o,count);o+=a.byteLength;return a;};
-  const V=take(Float32Array,nv*3), N=take(Float32Array,nv*3), F=take(Uint32Array,nf*3);
-  const C=take(Float32Array,nc*3), CE=take(Uint32Array,ne*2);
-  const SKI=take(Uint16Array,nv*K), SKW=take(Float32Array,nv*K), UV=take(Float32Array,nv*2);
-  rig={nv,nf,nc,ne,K,V,N,F,C,CE,SKI,SKW,UV,manifest};
-  cage=new XpbdCage({rest:C,edges:CE,compliance:MATERIALS[matKey].compliance,substeps:6,iterations:2});
-  cage.plasticity=MATERIALS[matKey].plasticity;
+  const V=take(Float32Array,nv*3),N=take(Float32Array,nv*3),F=take(Uint32Array,nf*3);
+  const C=take(Float32Array,nc*3),CE=take(Uint32Array,ne*2);
+  const SKI=take(Uint16Array,nv*K),SKW=take(Float32Array,nv*K),UV=take(Float32Array,nv*2);
+  const Cb=new Float32Array(nv*3),CR=new Float32Array(nv*3);
+  const img=new Image();
 
-  // interleave dynamic vertex buffer: pos(3), normal(3), uv(2), stress(1) = 9 floats
-  const dyn=new Float32Array(nv*9);
-  for(let i=0;i<nv;i++){dyn[i*9+3]=N[i*3];dyn[i*9+4]=N[i*3+1];dyn[i*9+5]=N[i*3+2];dyn[i*9+6]=UV[i*2];dyn[i*9+7]=UV[i*2+1];}
-  const vao=gl.createVertexArray(); gl.bindVertexArray(vao);
-  const vbo=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,vbo); gl.bufferData(gl.ARRAY_BUFFER,dyn.byteLength,gl.DYNAMIC_DRAW);
-  const stride=9*4;
-  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,stride,0);
-  gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,stride,12);
-  gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,stride,24);
-  const ebo=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ebo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,F,gl.STATIC_DRAW);
-  mesh={vao,vbo,ebo,dyn};
-
-  // pouch: slightly inflated convex hull-ish copy of the croissant surface (expanded along normals)
-  const pv=new Float32Array(nv*9);
+  await new Promise((res,rej)=>{img.onload=res;img.onerror=rej;img.src='assets/croissant_0.webp';});
+  const tc=document.createElement('canvas');tc.width=tc.height=1024;
+  const ctx=tc.getContext('2d');ctx.drawImage(img,0,0);
+  const tex=ctx.getImageData(0,0,1024,1024).data;
+  const sample=(u,v)=>{
+    const x=Math.min(1023,Math.max(0,Math.floor(u*1023)));
+    const y=Math.min(1023,Math.max(0,Math.floor((1-v)*1023)));
+    const k=(y*1024+x)*4;
+    return [tex[k]/255,tex[k+1]/255,tex[k+2]/255];
+  };
   for(let i=0;i<nv;i++){
-    const k=i*3;
-    pv[i*9]=V[k]+N[k]*0.024; pv[i*9+1]=Math.max(0.002,V[k+1]+N[k+1]*0.024); pv[i*9+2]=V[k+2]+N[k+2]*0.024;
-    pv[i*9+3]=N[k];pv[i*9+4]=N[k+1];pv[i*9+5]=N[k+2];
-    pv[i*9+6]=UV[i*2];pv[i*9+7]=UV[i*2+1];
+    const t=sample(UV[i*2],UV[i*2+1]);
+    const luma=t[0]*0.30+t[1]*0.59+t[2]*0.11;
+    const toast=Math.min(1,Math.max(0,(0.80-luma)/0.40));
+    Cb[i*3]=t[0]*(1-toast*0.45)+0.52*toast*0.45;
+    Cb[i*3+1]=t[1]*(1-toast*0.45)+0.25*toast*0.45;
+    Cb[i*3+2]=t[2]*(1-toast*0.45)+0.07*toast*0.45;
+    CR[i*3]=0.40;CR[i*3+1]=0.72;CR[i*3+2]=0;
   }
-  const pvao=gl.createVertexArray();gl.bindVertexArray(pvao);
-  const pvbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,pvbo);gl.bufferData(gl.ARRAY_BUFFER,pv.byteLength,gl.DYNAMIC_DRAW);
-  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,stride,0);
-  gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,stride,12);
-  gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,stride,24);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ebo);
-  pouchVao=pvao; pouchCount=nf*3; pouch={vao:pvao,vbo:pvbo,dyn:pv};
+  return {V,N,F,UV,C:Cb,CR,SKIC:CE,SKI,SKW,K,C,ne};
+}
+function noiseJS(x,y,z){
+  const h=(a,b,c)=>{const s=Math.sin(a*127.1+b*311.7+c*74.7)*43758.5453;return s-Math.floor(s);};
+  const ix=Math.floor(x),iy=Math.floor(y),iz=Math.floor(z);
+  let fx=x-ix,fy=y-iy,fz=z-iz;fx=fx*fx*(3-2*fx);fy=fy*fy*(3-2*fy);fz=fz*fz*(3-2*fz);
+  const m=(a,b,t)=>a+(b-a)*t;
+  return m(m(m(h(ix,iy,iz),h(ix+1,iy,iz),fx),m(h(ix,iy+1,iz),h(ix+1,iy+1,iz),fx),fy),
+           m(m(h(ix,iy,iz+1),h(ix+1,iy,iz+1),fx),m(h(ix,iy+1,iz+1),h(ix+1,iy+1,iz+1),fx),fy),fz);
+}
 
-  // textures
-  const loadTex=(url,srgb)=>new Promise((res,rej)=>{
-    const img=new Image(); img.onload=()=>{
-      const t=gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D,t);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
-      gl.texImage2D(gl.TEXTURE_2D,0,srgb?gl.SRGB8_ALPHA8:gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE,img);
-      gl.generateMipmap(gl.TEXTURE_2D); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT);
-      res(t);
-    }; img.onerror=rej; img.src=url;
-  });
-  const [albedo,orm,normalTex]=await Promise.all([
-    loadTex('assets/croissant_0.webp',true),loadTex('assets/croissant_1.webp',false),loadTex('assets/croissant_2.webp',false)
-  ]);
-  rig.tex={albedo,orm,normalTex};
-  $('hud').textContent=`${rig.nv.toLocaleString()} 顶点 · ${rig.nf.toLocaleString()} 三角面 · ${rig.nc} 物理笼节点 · ${rig.ne.toLocaleString()} 约束`;
+async function selectItem(idx){
+  itemIdx=idx;
+  const item=ITEMS[idx];
+  let geo, cageCfg;
+  if(item.shape==='croissant'){
+    const r=await loadCroissantFront();
+    geo={V:r.V,N:r.N,F:r.F,UV:r.UV,C:r.C,CR:r.CR};
+    cageCfg={rest:r.C,edges:r.SKIC,SKI:r.SKI,SKW:r.SKW,K:r.K,bounds:[r.V.reduce((a,v,i)=>i%3===0?Math.min(a,v):a,1e9),r.V.reduce((a,v,i)=>i%3===0?Math.max(a,v):a,-1e9),r.V.reduce((a,v,i)=>i%3===1?Math.min(a,v):a,1e9),r.V.reduce((a,v,i)=>i%3===1?Math.max(a,v):a,-1e9),r.V.reduce((a,v,i)=>i%3===2?Math.min(a,v):a,1e9),r.V.reduce((a,v,i)=>i%3===2?Math.max(a,v):a,-1e9)]};
+    cage=new XpbdCage({rest:r.C,edges:r.SKIC,compliance:item.stiffness,substeps:3,iterations:2});
+  } else {
+    geo=buildItem(item,null);
+    cageCfg=buildCage(item,geo);
+    cage=new XpbdCage({rest:cageCfg.rest,edges:cageCfg.edges,compliance:item.stiffness,substeps:3,iterations:2});
+  }
+  cage.plasticity=item.plasticity;
+  cage.gravity=-0.35;
+  cage.kShape=14.0;
+  cage.floorY=0.006;
+  active={item,geo,cageCfg,mesh:makeVao(geo,true),fill:makeVao(makeFilling(),false)};
+  const bag=buildPouch(cageCfg.bounds,item);
+  pouch={...makeVao(bag,true),map:bag.map};
+  damage=0;
+  document.querySelectorAll('[data-item]').forEach(b=>b.classList.toggle('active',+b.dataset.item===idx));
+  $('status').textContent=item.name;
+  $('hint').textContent=item.hint;
+}
+
+function skin(){
+  const {geo,cageCfg,mesh}=active;
+  const P=cage.pos, R=cageCfg.rest, {SKI,SKW,K}=cageCfg; const {V,N,UV,C,CR}=geo;
+  const dyn=mesh.dyn, nv=V.length/3;
+  for(let i=0;i<nv;i++){
+    let dx=0,dy=0,dz=0;
+    const k=i*K,o=i*13;
+    for(let j=0;j<K;j++){
+      const c=SKI[k+j]*3,w=SKW[k+j];
+      dx+=(P[c]-R[c])*w;dy+=(P[c+1]-R[c+1])*w;dz+=(P[c+2]-R[c+2])*w;
+    }
+    dyn[o]=V[i*3]+dx;dyn[o+1]=V[i*3+1]+dy;dyn[o+2]=V[i*3+2]+dz;
+    dyn[o+3]=N[i*3];dyn[o+4]=N[i*3+1];dyn[o+5]=N[i*3+2];
+    dyn[o+6]=UV[i*2];dyn[o+7]=UV[i*2+1];
+    dyn[o+8]=C[i*3];dyn[o+9]=C[i*3+1];dyn[o+10]=C[i*3+2];dyn[o+11]=CR[i*3];dyn[o+12]=CR[i*3+1];
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER,mesh.vbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,dyn);
+  // bag follows cage displacement and inflates slightly when pressed
+  const pd=pouch.dyn,bp=pouch.geo.V,pm=pouch.map;
+  const squeeze=pointer.down?pointer.squeeze:0;
+  for(let i=0;i<pm.length;i++){
+    const c=pm[i]*3,o=i*13;
+    const dx=P[c]-R[c],dy=P[c+1]-R[c+1],dz=P[c+2]-R[c+2];
+    pd[o]=bp[i*3]+dx*0.86;
+    pd[o+1]=bp[i*3+1]+dy*0.86+squeeze*0.010;
+    pd[o+2]=bp[i*3+2]+dz*0.86+squeeze*0.014;
+    pd[o+3]=pouch.geo.N[i*3];pd[o+4]=pouch.geo.N[i*3+1];pd[o+5]=pouch.geo.N[i*3+2];
+    pd[o+6]=pouch.geo.UV[i*2];pd[o+7]=pouch.geo.UV[i*2+1];
+    pd[o+8]=pouch.geo.C[i*3];pd[o+9]=pouch.geo.C[i*3+1];pd[o+10]=pouch.geo.C[i*3+2];pd[o+11]=pouch.geo.CR[i*3];pd[o+12]=pouch.geo.CR[i*3+1];
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER,pouch.vbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,pd);
+}
+
+function screenToWorld(px,py){
+  const asp=canvas.width/canvas.height,fov=0.72;
+  const ndc=[px*2-1,1-py*2];
+  const eye=[Math.sin(camera.yaw)*Math.cos(camera.pitch)*camera.dist,
+             camera.target[1]+Math.sin(camera.pitch)*camera.dist,
+             Math.cos(camera.yaw)*Math.cos(camera.pitch)*camera.dist];
+  const f=[camera.target[0]-eye[0],camera.target[1]-eye[1],camera.target[2]-eye[2]];
+  let fl=Math.hypot(...f);f[0]/=fl;f[1]/=fl;f[2]/=fl;
+  const r=[f[2],0,-f[0]];let rl=Math.hypot(...r)||1;r[0]/=rl;r[2]/=rl;
+  const u=[r[1]*f[2]-r[2]*f[1],r[2]*f[0]-r[0]*f[2],r[0]*f[1]-r[1]*f[0]];
+  const t=Math.tan(fov/2);
+  const dir=[f[0]+r[0]*ndc[0]*t*asp+u[0]*ndc[1]*t,f[1]+r[1]*ndc[0]*t*asp+u[1]*ndc[1]*t,f[2]+r[2]*ndc[0]*t*asp+u[2]*ndc[1]*t];
+  const dl=Math.hypot(...dir);dir[0]/=dl;dir[1]/=dl;dir[2]/=dl;
+  const planeY=0.22;
+  const s=(planeY-eye[1])/(dir[1]||-1e-5);
+  return [eye[0]+dir[0]*s,planeY,eye[2]+dir[2]*s];
+}
+function contactForPointer(){
+  if(!pointer.down)return null;
+  const R=active.cageCfg.rest;
+  const x=pointer.wx,z=pointer.wz,r=0.16+pointer.squeeze*0.05;
+  const push=0.020+pointer.squeeze*0.042;
+  return (p,n)=>{
+    const R2=r*r;
+    for(let i=0;i<n;i++){
+      const k=i*3,dx=p[k]-x,dz=p[k+2]-z;
+      const q=(dx*dx+dz*dz)/R2;
+      if(q>=1)continue;
+      const w=(1-q)*(1-q);
+      p[k]-=dx*0.035*w;p[k+2]-=dz*0.035*w;
+      const floor=Math.max(0.006,R[k+1]*0.45);
+      p[k+1]=Math.max(floor,p[k+1]-push*0.28*w);
+    }
+  };
+}
+
+function audio(kind,intensity){
+  try{
+    if(!audio.ctx)audio.ctx=new (window.AudioContext||window.webkitAudioContext)();
+    const ac=audio.ctx,t=ac.currentTime;
+    const osc=ac.createOscillator(),gain=ac.createGain(),filt=ac.createBiquadFilter();
+    filt.type='bandpass';filt.frequency.value=kind==='snap'?2600:1200;filt.Q.value=kind==='snap'?3:1.2;
+    osc.type=kind==='snap'?'square':'triangle';
+    osc.frequency.setValueAtTime(kind==='snap'?540:240,t);
+    osc.frequency.exponentialRampToValueAtTime(90,t+0.09);
+    gain.gain.setValueAtTime(0.0001,t);gain.gain.linearRampToValueAtTime(Math.min(0.16,0.03+intensity*0.12),t+0.005);
+    gain.gain.exponentialRampToValueAtTime(0.0001,t+0.12);
+    osc.connect(filt);filt.connect(gain);gain.connect(ac.destination);osc.start(t);osc.stop(t+0.13);
+  }catch(e){}
+}
+
+function drawMesh(mesh,count,mode,uniforms){
+  gl.useProgram(program);gl.bindVertexArray(mesh.vao);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,mesh.ebo);
+  for(const [k,v] of Object.entries(uniforms)){
+    let loc=uniformsCache.get(k);
+    if(loc===undefined){loc=gl.getUniformLocation(program,k);uniformsCache.set(k,loc);}
+    if(loc===null)continue;
+    if(v instanceof Float32Array){
+      if(v.length===16)gl.uniformMatrix4fv(loc,false,v);
+      else if(v.length===3)gl.uniform3fv(loc,v);
+      else if(v.length===4)gl.uniform4fv(loc,v);
+      else if(v.length===2)gl.uniform2fv(loc,v);
+    }else if(typeof v==='number'){
+      if(k==='uMode')gl.uniform1i(loc,v);else gl.uniform1f(loc,v);
+    }
+  }
+  gl.drawElements(mode,count,gl.UNSIGNED_INT,0);
+}
+
+let floorVao;
+function makeFloor(){
+  if(floorVao)return floorVao;
+  const s=5,y=-0.002;
+  const data=new Float32Array([
+    -s,y,-s, 0,1,0, 0,0, 1,1,1, 0,0,
+     s,y,-s, 0,1,0, 1,0, 1,1,1, 0,0,
+     s,y, s, 0,1,0, 1,1, 1,1,1, 0,0,
+    -s,y,-s, 0,1,0, 0,0, 1,1,1, 0,0,
+     s,y, s, 0,1,0, 1,1, 1,1,1, 0,0,
+    -s,y, s, 0,1,0, 0,1, 1,1,1, 0,0]);
+  floorVao=gl.createVertexArray();gl.bindVertexArray(floorVao);
+  const vbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+  const ebo=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ebo);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array([0,1,2,3,4,5]),gl.STATIC_DRAW);
+  floorVao.ebo=ebo;
+
+  for(let a=0;a<5;a++)gl.enableVertexAttribArray(a);
+  gl.vertexAttribPointer(0,3,gl.FLOAT,false,40,0);
+  gl.vertexAttribPointer(1,3,gl.FLOAT,false,40,12);
+  gl.vertexAttribPointer(2,2,gl.FLOAT,false,40,24);
+  gl.vertexAttribPointer(3,3,gl.FLOAT,false,40,32);
+  gl.vertexAttribPointer(4,2,gl.FLOAT,false,40,36);
+  return floorVao;
 }
 
 function makeSceneFbo(w,h){
-  if(sceneFbo) { gl.deleteFramebuffer(sceneFbo);gl.deleteTexture(sceneTex);gl.deleteRenderbuffer(sceneDepth); }
+  if(sceneFbo){gl.deleteFramebuffer(sceneFbo);gl.deleteTexture(sceneTex);gl.deleteRenderbuffer(sceneDepth);}
   sceneTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,sceneTex);
   gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
@@ -122,267 +370,102 @@ function makeSceneFbo(w,h){
   gl.bindFramebuffer(gl.FRAMEBUFFER,null);
 }
 
-// skinning: 4-bone LBS from cage positions + recompute smooth normals
-function skin(){
-  const {nv,K,V,N,SKI,SKW,dyn}={...rig,...mesh};
-  const P=cage.pos;
-  // zero dynamic positions & normals
-  const dynN=dyn;
-  dyn.fill(0);
-    for(let i=0;i<nv;i++){
-    let x=0,y=0,z=0;
-    const k=i*K, o=i*9;
-    for(let j=0;j<K;j++){
-      const w=SKW[k+j], c=SKI[k+j]*3;
-      x+=P[c]*w; y+=P[c+1]*w; z+=P[c+2]*w;
-    }
-    dynN[o]=x; dynN[o+1]=y; dynN[o+2]=z;
-    dynN[o+3]=N[i*3]; dynN[o+4]=N[i*3+1]; dynN[o+5]=N[i*3+2];
-    dynN[o+6]=rig.UV[i*2]; dynN[o+7]=rig.UV[i*2+1];
-    dynN[o+8]=0;
-  }
-  // normals from face cross-products accumulated into vertex normals (deformed space)
-  const F=rig.F;
-    // reuse a temp normal accumulator
-  if(!skin.acc) skin.acc=new Float32Array(nv*3);
-  const acc=skin.acc; acc.fill(0);
-  for(let f=0;f<F.length;f+=3){
-    const a=F[f]*9,b=F[f+1]*9,c=F[f+2]*9;
-    const ux=dyn[b]-dyn[a],uy=dyn[b+1]-dyn[a+1],uz=dyn[b+2]-dyn[a+2];
-    const vx=dyn[c]-dyn[a],vy=dyn[c+1]-dyn[a+1],vz=dyn[c+2]-dyn[a+2];
-    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
-    for(const o of [a,b,c]){acc[o]+=nx;acc[o+1]+=ny;acc[o+2]+=nz;}
-  }
-  for(let i=0;i<nv;i++){
-    const o=i*9,l=Math.hypot(acc[o],acc[o+1],acc[o+2])||1;
-    dyn[o+3]=acc[o]/l;dyn[o+4]=acc[o+1]/l;dyn[o+5]=acc[o+2]/l;
-    let s=0;const k=i*K;
-    for(let j=0;j<K;j++) s+=cage.stress[SKI[k+j]]*SKW[k+j];
-    dyn[o+8]=Math.min(1,s*7);
-  }
-  gl.bindBuffer(gl.ARRAY_BUFFER,mesh.vbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,dyn);
-  // pouch follows smoothed skin with slight offset
-  const pd=pouch.dyn;
-  for(let i=0;i<nv*9;i++) pd[i]=dyn[i];
-  for(let i=0;i<nv;i++){
-    const o=i*9, p=o*0+1;
-    pd[o]+=dyn[o+3]*0.028;
-    pd[o+1]=Math.max(0.001,dyn[o+1]+dyn[o+4]*0.028);
-    pd[o+2]+=dyn[o+5]*0.028;
-  }
-  gl.bindBuffer(gl.ARRAY_BUFFER,pouch.vbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,pd);
-}
-
-// project screen pointer onto object plane using inverse view-projection
-let VP=mat4.ident();
-function screenToWorld(px,py){
-  // ray through pixel, intersect horizontal plane y=0.20 (approx croissant center)
-  const asp=canvas.width/canvas.height, fov=0.72;
-  const ndc=[px*2-1, 1-py*2];
-  const eye=[Math.sin(camera.yaw)*Math.cos(camera.pitch)*camera.dist,
-             camera.target[1]+Math.sin(camera.pitch)*camera.dist,
-             Math.cos(camera.yaw)*Math.cos(camera.pitch)*camera.dist];
-  const f=[camera.target[0]-eye[0],camera.target[1]-eye[1],camera.target[2]-eye[2]];
-  let fl=Math.hypot(...f);f[0]/=fl;f[1]/=fl;f[2]/=fl;
-  const r=[f[2],0,-f[0]];let rl=Math.hypot(...r)||1;r[0]/=rl;r[2]/=rl;
-  const u=[r[1]*f[2]-r[2]*f[1],r[2]*f[0]-r[0]*f[2],r[0]*f[1]-r[1]*f[0]];
-  const t=Math.tan(fov/2);
-  const dir=[f[0]+r[0]*ndc[0]*t*asp+u[0]*ndc[1]*t, f[1]+r[1]*ndc[0]*t*asp+u[1]*ndc[1]*t, f[2]+r[2]*ndc[0]*t*asp+u[2]*ndc[1]*t];
-  const dl=Math.hypot(...dir);dir[0]/=dl;dir[1]/=dl;dir[2]/=dl;
-  const planeY=0.16;
-  const s=(planeY-eye[1])/(dir[1]||-1e-5);
-  return [eye[0]+dir[0]*s, planeY, eye[2]+dir[2]*s];
-}
-
-function contactForPointer(){
-  if(!pointer.down) return null;
-  const x=pointer.wx, z=pointer.wz, r=0.13+pointer.squeeze*0.06;
-  const depth=0.14+pointer.squeeze*0.16; // press down from top
-  return (p,n,h)=>{
-    const R2=r*r;
-    for(let i=0;i<n;i++){
-      const k=i*3;
-      const dx=p[k]-x, dz=p[k+2]-z;
-      const q=(dx*dx+dz*dz)/R2;
-      if(q>=1) continue;
-      // top-down squeeze: compress toward table, lateral bulge allowed by XPBD distance constraints
-      const w=(1-q)*(1-q);
-      const cap=0.395-depth*w;
-      if(p[k+1]>cap) p[k+1]=cap;
-    }
-  };
-}
-
-function audio(kind, intensity){
-  try{
-    if(!audio.ctx) audio.ctx=new (window.AudioContext||window.webkitAudioContext)();
-    const ac=audio.ctx, t=ac.currentTime;
-    const osc=ac.createOscillator(), gain=ac.createGain(), filt=ac.createBiquadFilter();
-    filt.type='bandpass'; filt.frequency.value=kind==='snap'?2400:kind==='crisp'?1400:620;
-    filt.Q.value=kind==='snap'?3:1.2;
-    osc.type=kind==='snap'?'square':'triangle';
-    osc.frequency.setValueAtTime(kind==='snap'?520:240,t);
-    osc.frequency.exponentialRampToValueAtTime(kind==='boing'?420:90,t+0.09);
-    gain.gain.setValueAtTime(0.0001,t);
-    gain.gain.linearRampToValueAtTime(Math.min(0.22,0.04+intensity*0.18),t+0.005);
-    gain.gain.exponentialRampToValueAtTime(0.0001,t+0.13);
-    osc.connect(filt);filt.connect(gain);gain.connect(ac.destination);osc.start(t);osc.stop(t+0.14);
-  }catch(e){}
-}
-
-function drawMesh(vao,count,mode,uniforms){
-  gl.useProgram(program);
-  gl.bindVertexArray(vao);
-  if(vao.indices) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,vao.indices);
-  for(const [k,v] of Object.entries(uniforms)){
-    const loc=gl.getUniformLocation(program,k);
-    if(loc===null) continue;
-    if(v instanceof Float32Array){
-      if(v.length===16) gl.uniformMatrix4fv(loc,false,v);
-      else if(v.length===2) gl.uniform2fv(loc,v);
-      else if(v.length===3) gl.uniform3fv(loc,v);
-      else if(v.length===4) gl.uniform4fv(loc,v);
-    } else if(typeof v==='number'){
-      if(k==='uMode') gl.uniform1i(loc,v);
-      else gl.uniform1f(loc,v);
-    }
-  }
-  gl.drawElements(mode,count,gl.UNSIGNED_INT,0);
-}
-
 function render(){
-  const w=canvas.width,h=canvas.height;
-  const asp=w/h;
+  if(!active)return;
+  const w=canvas.width,h=canvas.height,asp=w/h;
   const eye=[Math.sin(camera.yaw)*Math.cos(camera.pitch)*camera.dist,
              camera.target[1]+Math.sin(camera.pitch)*camera.dist,
              Math.cos(camera.yaw)*Math.cos(camera.pitch)*camera.dist];
   const proj=mat4.perspective(0.72,asp,0.05,20);
   const view=mat4.lookAt(eye,camera.target,[0,1,0]);
-  VP=mat4.mul(proj,view);
-  const model=mat4.ident();
-  const light=[-0.45,0.82,0.52];
-  const common={uProj:proj,uView:view,uModel:model,uCam:new Float32Array(eye),uLightDir:new Float32Array(light),
-    uResolution:new Float32Array([w,h]),uTime:performance.now()/1000};
+  const item=active.item;
+  const common={uProj:proj,uView:view,uModel:mat4.ident(),uCam:new Float32Array(eye),
+    uLightDir:new Float32Array([-0.45,0.82,0.54]),uResolution:new Float32Array([w,h]),uTime:performance.now()/1000,
+    uDamage:damage,uSqueeze:pointer.down?Math.min(1,0.35+pointer.squeeze):0,uFillOn:fillOn?1.0:0.0,uCroissant:item.shape==='croissant'?1.0:0.0,uCrack:item.crack,uIdeal:fillOn?1:0,
+    uTint:new Float32Array([1,1,1,1]),uFill:new Float32Array(item.filling),uFillCore:new Float32Array(item.fillCore),uGlaze:item.glaze};
 
-  // Pass 1: opaque body + floor into offscreen scene texture (for screen-space refraction)
-  gl.bindFramebuffer(gl.FRAMEBUFFER,sceneFbo);
-  gl.viewport(0,0,w,h);
-  gl.clearColor(0.09,0.09,0.105,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-  gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
-  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D,null);
-  const M=MATERIALS[matKey];
-  const bindBodyTex=()=>{gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rig.tex.albedo);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,rig.tex.orm);gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,rig.tex.normalTex);};
-  const clearBodyTex=()=>{gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,null);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,null);gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,null);};
-  bindBodyTex();
-  drawMesh(mesh.vao,rig.nf*3,gl.TRIANGLES,{...common,uMode:0,uTint:new Float32Array([...M.tint,M.roughness]),uDamage:damage,uIdeal:M.ideal,uMat:MATERIAL_ORDER.indexOf(matKey)});
-  // floor quad
-  const fvao=makeFloor();
-  clearBodyTex();
-  drawMesh(fvao,6,gl.TRIANGLES,{...common,uMode:3,uTint:new Float32Array([1,1,1,1]),uDamage:0,uIdeal:0});
+  gl.bindFramebuffer(gl.FRAMEBUFFER,sceneFbo);gl.viewport(0,0,w,h);
+  gl.clearColor(0.96,0.90,0.82,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,null);
+  drawMesh(active.mesh,active.mesh.count,gl.TRIANGLES,{...common,uMode:0});
+  drawMesh(makeFloor(),6,gl.TRIANGLES,{...common,uMode:3});
 
-  // Pass 2: transparent pouch & slime to screen
-  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-  gl.viewport(0,0,w,h);
-  gl.clearColor(0.09,0.09,0.105,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-  // copy opaque pass
-  gl.bindFramebuffer(gl.READ_FRAMEBUFFER,sceneFbo);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
   gl.bindFramebuffer(gl.READ_FRAMEBUFFER,sceneFbo);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
   gl.blitFramebuffer(0,0,w,h,0,0,w,h,gl.COLOR_BUFFER_BIT,gl.NEAREST);
   gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
-  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D,sceneTex);
-  clearBodyTex();
+  gl.viewport(0,0,w,h);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,sceneTex);
   gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
   gl.depthMask(false);
-  if(slimeOn) drawMesh(mesh.vao,rig.nf*3,gl.TRIANGLES,{...common,uMode:4,uTint:new Float32Array([...M.slimeRGB,slimeAmt]),uDamage:damage,uIdeal:0,uMat:MATERIAL_ORDER.indexOf(matKey)});
-  if(pouchOn) drawMesh(pouch.vao,pouchCount,gl.TRIANGLES,{...common,uMode:1,uTint:new Float32Array([1,1,1,1]),uDamage:damage,uIdeal:M.ideal,uMat:MATERIAL_ORDER.indexOf(matKey)});
+  if(pouchOn)drawMesh(pouch,pouch.count,gl.TRIANGLES,{...common,uMode:1});
+  const burst=fillOn?Math.max(0,damage-0.18):0;
+  const sc=(item.shape==='croissant'?0.55:0.62)+burst*(item.shape==='croissant'?0.9:1.2);
+  const ty=item.shape==='egg'?0.02:0.0;
+  const fsc=sc*(item.shape==='egg'?0.72:1.0);
+  const fillModel=new Float32Array([fsc,0,0,0, 0,fsc,0,0, 0,0,fsc,0, 0,ty,0,1]);
+  const model=new Float32Array([sc,0,0,0, 0,sc,0,0, 0,0,sc,0, 0,ty,0,1]);
+  const fillAlpha=fillOn?(item.shape==='croissant'?Math.min(0.22,burst*0.45):Math.min(0.42,burst*0.9)):0.0;
+  drawMesh(active.fill,active.fill.count,gl.TRIANGLES,{...common,uModel:fillModel,uMode:2,uFillAlpha:fillAlpha});
   gl.depthMask(true);gl.disable(gl.BLEND);
 }
 
-let floorVao;
-function makeFloor(){
-  if(floorVao) return floorVao;
-  const s=4, y=-0.002;
-  const data=new Float32Array([
-    -s,y,-s, 0,1,0, 0,0, 0,0,0,
-     s,y,-s, 0,1,0, 1,0, 0,0,0,
-     s,y, s, 0,1,0, 1,1, 0,0,0,
-    -s,y,-s, 0,1,0, 0,0, 0,0,0,
-     s,y, s, 0,1,0, 1,1, 0,0,0,
-    -s,y, s, 0,1,0, 0,1, 0,0,0]);
-  floorVao=gl.createVertexArray();gl.bindVertexArray(floorVao);
-  const vbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
-  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,36,0);
-  gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,36,12);
-  gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,36,24);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,mesh.ebo);
-  return floorVao;
-}
-
 function loop(now){
-  const dt=Math.min(0.033,(now-lastT)/1000);lastT=now;
+  const dt=Math.min(0.05,(now-lastT)/1000);lastT=now;
   fps=fps*0.9+(1/Math.max(dt,1e-4))*0.1;
-  if(cage){
-    const contacts=[];
-    const c=contactForPointer(); if(c) contacts.push(c);
-    cage.step(dt,contacts);
-    skin();
+  if(active){
+    frame++;
+    if(frame%2===1){
+      const contacts=[];
+      const c=contactForPointer();if(c)contacts.push(c);
+      cage.step(dt*2,contacts);
+      skin();
+    }
     render();
-    // damage accumulation from sustained squeeze
-    if(pointer.down) { damage=Math.min(1,damage+dt*(0.08+pointer.squeeze*0.25)); }
-    else damage=Math.max(0,damage-dt*0.02);
+    if(pointer.down)damage=Math.min(1,damage+dt*(0.24+pointer.squeeze*0.55));
+    else damage=Math.max(0,damage-dt*0.03);
     $('fps').textContent=`${Math.round(fps)} FPS`;
   }
   requestAnimationFrame(loop);
 }
 
-// events
 function setPointer(e){
   const r=canvas.getBoundingClientRect();
-  const x=(e.clientX-r.left)/r.width, y=(e.clientY-r.top)/r.height;
+  const x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height;
   pointer.x=x;pointer.y=y;
-  const w=screenToWorld(x,y);
-  pointer.wx=w[0];pointer.wy=w[1];pointer.wz=w[2];
+  const w=screenToWorld(x,y);pointer.wx=w[0];pointer.wy=w[1];pointer.wz=w[2];
 }
 canvas.addEventListener('pointerdown',e=>{
-  canvas.setPointerCapture(e.pointerId);
-  pointer.down=true;pointer.squeeze=0.55;setPointer(e);
-  audio(MATERIALS[matKey].sound,0.4);
+  canvas.setPointerCapture(e.pointerId);pointer.down=true;pointer.squeeze=0.6;setPointer(e);
+  audio('crisp',0.4);
 });
 canvas.addEventListener('pointermove',e=>{
-  const prevx=pointer.x,prevy=pointer.y;setPointer(e);
-  if(pointer.down){
-    const speed=Math.hypot(pointer.x-prevx,pointer.y-prevy);
-    pointer.squeeze=Math.min(1,pointer.squeeze+speed*2.4);
-  }
+  const px=pointer.x,py=pointer.y;setPointer(e);
+  if(pointer.down)pointer.squeeze=Math.min(1,pointer.squeeze+Math.hypot(pointer.x-px,pointer.y-py)*2.4);
 });
 canvas.addEventListener('pointerup',()=>{pointer.down=false;pointer.squeeze=0;});
 canvas.addEventListener('pointercancel',()=>{pointer.down=false;pointer.squeeze=0;});
 canvas.addEventListener('wheel',e=>{camera.dist=Math.max(0.9,Math.min(3.2,camera.dist+e.deltaY*0.0012));e.preventDefault();},{passive:false});
 let dragCam=false,dragX=0,dragY=0;
 canvas.addEventListener('contextmenu',e=>{e.preventDefault();dragCam=true;dragX=e.clientX;dragY=e.clientY;});
-window.addEventListener('pointermove',e=>{if(dragCam){camera.yaw+=(e.clientX-dragX)*0.008;camera.pitch=Math.max(0.05,Math.min(1.35,camera.pitch+(e.clientY-dragY)*0.006));dragX=e.clientX;dragY=e.clientY;}});
+window.addEventListener('pointermove',e=>{if(dragCam){camera.yaw+=(e.clientX-dragX)*0.008;camera.pitch=Math.max(0.02,Math.min(1.3,camera.pitch+(e.clientY-dragY)*0.006));dragX=e.clientX;dragY=e.clientY;}});
 window.addEventListener('pointerup',()=>dragCam=false);
 
-// UI
 function bindUI(){
-  document.querySelectorAll('[data-mat]').forEach(b=>b.onclick=()=>{
-    matKey=b.dataset.mat;
-    document.querySelectorAll('[data-mat]').forEach(x=>x.classList.toggle('active',x===b));
-    const M=MATERIALS[matKey];
-    cage.compliance=M.compliance;cage.plasticity=M.plasticity;
-    cage.reset();damage=0;
-    $('status').textContent=M.label;
-    audio(M.sound,0.3);
+  const bar=$('items');
+  ITEMS.forEach((it,i)=>{
+    const b=document.createElement('button');
+    b.dataset.item=i;b.textContent=it.name;b.className=i===0?'active':'';
+    b.onclick=()=>selectItem(i);
+    bar.appendChild(b);
   });
-  $('reset').onclick=()=>{cage.reset();damage=0;audio('squish',0.2);};
+  $('reset').onclick=()=>{cage.reset();damage=0;};
   $('togglePouch').onchange=e=>pouchOn=e.target.checked;
-  $('toggleSlime').onchange=e=>slimeOn=e.target.checked;
-  $('slimeAmt').oninput=e=>slimeAmt=+e.target.value;
-  $('damage').oninput=e=>damage=+e.target.value;
+  $('toggleFill').onchange=e=>fillOn=e.target.checked;
 }
 
 function resize(){
-  const dpr=Math.min(window.devicePixelRatio||1,1.5);
+  const dpr=Math.min(window.devicePixelRatio||1,1.0);
   const w=Math.round(canvas.clientWidth*dpr),h=Math.round(canvas.clientHeight*dpr);
   if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;makeSceneFbo(w,h);}
 }
@@ -390,13 +473,13 @@ function resize(){
 (async()=>{
   program=makeProgram(VS,FS);
   gl.useProgram(program);
-  gl.activeTexture(gl.TEXTURE0);gl.uniform1i(gl.getUniformLocation(program,'uAlbedo'),0);
-  gl.activeTexture(gl.TEXTURE1);gl.uniform1i(gl.getUniformLocation(program,'uORM'),1);
-  gl.activeTexture(gl.TEXTURE2);gl.uniform1i(gl.getUniformLocation(program,'uNormalTex'),2);
-  gl.activeTexture(gl.TEXTURE3);gl.uniform1i(gl.getUniformLocation(program,'uScene'),3);
-  await loadRig();
-  window.__app={get cage(){return cage},set pouchOn(v){pouchOn=v},set slimeOn(v){slimeOn=v},get damage(){return damage},set damage(v){damage=v},get pointer(){return pointer},set matKey(v){matKey=v},};
+  gl.uniform1i(gl.getUniformLocation(program,'uScene'),0);
+
+  await selectItem(0);
+
   resize();window.addEventListener('resize',resize);
+
   bindUI();
+  window.__app={selectItem,get cage(){return cage},get damage(){return damage},set damage(v){damage=v},get pointer(){return pointer},get camera(){return camera},ITEMS};
   requestAnimationFrame(loop);
 })();
