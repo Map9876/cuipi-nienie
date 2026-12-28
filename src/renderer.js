@@ -6,10 +6,11 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
 layout(location=2) in vec2 aUV;
 layout(location=3) in vec3 aColor;
-layout(location=4) in vec2 aMat;  // roughness, crack
+layout(location=4) in vec3 aMat;  // roughness, crack, strain
 uniform mat4 uProj, uView, uModel;
 out vec3 vWorld, vNormal, vColor, vRest;
-out vec2 vUV, vMat;
+out vec2 vUV;
+out vec3 vMat;
 void main(){
   vec4 wp = uModel*vec4(aPos,1.0);
   vWorld = wp.xyz;
@@ -24,12 +25,13 @@ void main(){
 export const FS = `#version 300 es
 precision highp float;
 in vec3 vWorld, vNormal, vColor, vRest;
-in vec2 vUV, vMat;
+in vec2 vUV;
+in vec3 vMat;
 uniform sampler2D uScene;
 uniform vec3 uCam, uLightDir;
 uniform vec2 uResolution;
 uniform int uMode;          // 0=body, 1=bag, 2=filling, 3=floor, 4=filling-front-glass
-uniform float uTime, uDamage, uSqueeze, uCrack, uIdeal, uFillOn, uFillAlpha, uCroissant;
+uniform float uTime, uDamage, uSqueeze, uCrack, uIdeal, uFillOn, uCroissant;
 uniform vec4 uTint;         // rgb + roughScale
 uniform vec3 uFill, uFillCore;
 uniform float uGlaze;
@@ -67,6 +69,7 @@ void main(){
   if(uMode==0){ // opaque distinct object with crisp fracture + filling exposed
     vec3 albedo=vColor*uTint.rgb;
     float rough=clamp(vMat.x*uTint.a,.14,.82);
+    float strain=clamp(vMat.z,0.,1.);
     // croissant: warm golden bun, keep toasted rim browned but not black
     if(uCroissant>0.5){
       albedo=max(albedo,vec3(.32,.18,.07));
@@ -93,14 +96,15 @@ void main(){
     float n1=fbm(vRest*5.0+3.0);
     float n2=fbm(vRest*15.0+9.0);
     float cr=n1*.68+n2*.32;
-    float center=smoothstep(.24,.02,length(vRest.xz));
     float divide=abs(cr-(.50+fbm(vRest*4.0)*.05));
     float line=1.-smoothstep(.055,.135,divide);
     float branch=1.-smoothstep(.014,.042,abs(fbm(vRest*13.0+7.0)-.5));
-    float crackMask=clamp(line+branch*.30,0.,1.)*(.12+.88*center);
-    float cracked=smoothstep(.18,.58,uDamage*uCrack)*uCrack;
-    if(uCroissant<0.5) cracked=max(cracked,smoothstep(.42,.78,uDamage)*0.65);
+    // Cracks follow live topological strain, not a central expanding circle.
+    float stress=clamp(strain*7.0 + uSqueeze*0.35*strain,0.,1.);
+    float cracked=smoothstep(.12,.50,stress*uCrack)*uCrack;
+    cracked=max(cracked,smoothstep(.35,.85,uDamage*0.25+stress*0.75)*uCrack*0.65);
     float crackBoost=1.0+0.45*(1.0-uFillOn);
+    float crackMask=clamp(line+branch*.30,0.,1.)*smoothstep(.04,.28,stress);
     float core=smoothstep(.20,.70,uDamage);
     vec3 shell=mix(col,col*.23,.88*clamp(cracked*crackBoost,0.,1.)*crackMask);
     // glossy glaze / butter sheen
@@ -111,21 +115,6 @@ void main(){
     goo=pow(clamp(goo,0.,1.),vec3(1.0/2.2))*(0.82+0.28*wrap);
     outc=mix(outc,goo,min(0.95,crackMask*cracked*(0.28+0.72*uFillOn)));
     frag=vec4(outc,1.);
-    return;
-  }
-
-  if(uMode==2 || uMode==4){ // gooey filling burst visible under pouch
-    vec3 H=normalize(V+L);
-    float NoV=max(dot(N,V),1e-4);
-    float n=noise(vRest*22.0)*.5+noise(vRest*48.0)*.5;
-    vec3 col=mix(uFill,uFillCore,smoothstep(.25,.75,n+.25*uSqueeze));
-    float wrap=clamp((dot(N,L)+.4)/1.4,0.,1.);
-    col*=0.84+0.30*wrap;
-    float spec=pow(max(dot(N,H),0.),48.)*(0.5+uGlaze);
-    col+=vec3(1.,.97,.92)*spec*.65;
-    float alpha=uFillAlpha;
-    if(uMode==4) alpha*=.45;
-    frag=vec4(pow(clamp(col,0.,1.),vec3(1.0/2.2)),alpha);
     return;
   }
 

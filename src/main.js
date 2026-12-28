@@ -1,5 +1,5 @@
 // 啊捏 · Squish Lab — distinct squishy items in real crinkled bags + XPBD soft body
-import {XpbdCage} from './xpbd.js';
+import {TopoSolver, buildCoarseTopology, sphereContact} from './topo.js';
 import {VS, FS} from './renderer.js';
 import {ITEMS, buildItem, buildCage} from './items.js';
 
@@ -39,7 +39,7 @@ const mat4={
 };
 
 // Real closed pillow-shaped LDPE pouch: front+back bulging faces, side walls, top crimp, bottom weld.
-function buildPouch(bounds,item){
+function buildPouch(bounds,item,cageRest,topoRest){
   const [minX,maxX,minY,maxY,minZ,maxZ]=bounds;
   const cx=(minX+maxX)/2, cy=(minY+maxY)/2, cz=(minZ+maxZ)/2;
   const halfW=(maxX-minX)/2+0.105, halfH=(maxY-minY)/2+0.145;
@@ -106,38 +106,52 @@ function buildPouch(bounds,item){
   const map=new Uint16Array(V.length/3);
   for(let i=0;i<map.length;i++){
     let best=0,bd=1e9;
-    for(let j=0;j<cage.pos.length;j+=3){
-      const dx=V[i*3]-cage.pos[j],dy=V[i*3+1]-cage.pos[j+1],dz=V[i*3+2]-cage.pos[j+2];
+    for(let j=0;j<topoRest.length;j+=3){
+      const dx=V[i*3]-topoRest[j],dy=V[i*3+1]-topoRest[j+1],dz=V[i*3+2]-topoRest[j+2];
       const d=dx*dx+dy*dy+dz*dz;
       if(d<bd){bd=d;best=j/3;}
     }
     map[i]=best;
   }
-  return {V:new Float32Array(V),N:new Float32Array(Nrm),F:new Uint32Array(F),UV:new Float32Array(UV),C:new Float32Array(C),CR:new Float32Array(CR),map};
+  return {V:new Float32Array(V),N:new Float32Array(Nrm),F:new Uint32Array(F),UV:new Float32Array(UV),C:new Float32Array(C),CR:new Float32Array(CR),ST:new Float32Array(V.length/3),map};
+}
+
+function recomputeNormals(V,F,N){
+  N.fill(0);
+  for(let t=0;t<F.length;t+=3){
+    const a=F[t]*3,b=F[t+1]*3,c=F[t+2]*3;
+    const ux=V[b]-V[a],uy=V[b+1]-V[a+1],uz=V[b+2]-V[a+2];
+    const vx=V[c]-V[a],vy=V[c+1]-V[a+1],vz=V[c+2]-V[a+2];
+    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+    N[a]+=nx;N[a+1]+=ny;N[a+2]+=nz;
+    N[b]+=nx;N[b+1]+=ny;N[b+2]+=nz;
+    N[c]+=nx;N[c+1]+=ny;N[c+2]+=nz;
+  }
+  for(let i=0;i<N.length;i+=3){const l=Math.hypot(N[i],N[i+1],N[i+2])||1;N[i]/=l;N[i+1]/=l;N[i+2]/=l;}
 }
 
 function makeVao(geo,dynamic){
-  const dyn=new Float32Array(geo.V.length/3*13);
+  const dyn=new Float32Array(geo.V.length/3*14);
   for(let i=0;i<geo.V.length/3;i++){
     dyn[i*13]=geo.V[i*3];dyn[i*13+1]=geo.V[i*3+1];dyn[i*13+2]=geo.V[i*3+2];
     dyn[i*13+3]=geo.N[i*3];dyn[i*13+4]=geo.N[i*3+1];dyn[i*13+5]=geo.N[i*3+2];
     dyn[i*13+6]=geo.UV[i*2];dyn[i*13+7]=geo.UV[i*2+1];
-    dyn[i*13+8]=geo.C[i*3];dyn[i*13+9]=geo.C[i*3+1];dyn[i*13+10]=geo.C[i*3+2];
-    dyn[i*13+11]=geo.CR[i*3];dyn[i*13+12]=geo.CR[i*3+1];
+    dyn[i*14+8]=geo.C[i*3];dyn[i*14+9]=geo.C[i*3+1];dyn[i*14+10]=geo.C[i*3+2];
+    dyn[i*14+11]=geo.CR[i*3];dyn[i*14+12]=geo.CR[i*3+1];dyn[i*14+13]=geo.ST?geo.ST[i]:0;
   }
   const vao=gl.createVertexArray();gl.bindVertexArray(vao);
   const vbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vbo);
   gl.bufferData(gl.ARRAY_BUFFER,dyn.byteLength,dynamic?gl.DYNAMIC_DRAW:gl.STATIC_DRAW);
   gl.bufferSubData(gl.ARRAY_BUFFER,0,dyn);
-  const stride=52;
+  const stride=56;
   for(let a=0;a<5;a++)gl.enableVertexAttribArray(a);
   gl.vertexAttribPointer(0,3,gl.FLOAT,false,stride,0);
   gl.vertexAttribPointer(1,3,gl.FLOAT,false,stride,12);
   gl.vertexAttribPointer(2,2,gl.FLOAT,false,stride,24);
   gl.vertexAttribPointer(3,3,gl.FLOAT,false,stride,32);
-  gl.vertexAttribPointer(4,2,gl.FLOAT,false,stride,44);
+  gl.vertexAttribPointer(4,3,gl.FLOAT,false,stride,44);
   const ebo=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ebo);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,geo.F,gl.STATIC_DRAW);
-  return {vao,vbo,ebo,dyn,count:geo.F.length,geo};
+  return {vao,vbo,ebo,dyn,count:geo.F.length,geo,Vn:new Float32Array(geo.V.length),Nn:new Float32Array(geo.N.length)};
 }
 
 // gooey filling blob: squashed sphere that oozes out of the cracks when squeezed
@@ -155,7 +169,7 @@ function makeFilling(){
     const a=idx(i,j),b=idx(i+1,j),c=idx(i+1,j+1),d=idx(i,j+1);
     F.push(a,b,c,a,c,d);
   }
-  return {V:new Float32Array(V),N:new Float32Array(N),F:new Uint32Array(F),UV:new Float32Array(UV),C:new Float32Array(C),CR:new Float32Array(CR)};
+  return {V:new Float32Array(V),N:new Float32Array(N),F:new Uint32Array(F),UV:new Float32Array(UV),C:new Float32Array(C),CR:new Float32Array(CR),ST:new Float32Array(V.length/3)};
 }
 
 async function loadCroissantFront(){
@@ -205,23 +219,31 @@ function noiseJS(x,y,z){
 async function selectItem(idx){
   itemIdx=idx;
   const item=ITEMS[idx];
-  let geo, cageCfg;
+  let geo, cageCfg, topo;
   if(item.shape==='croissant'){
     const r=await loadCroissantFront();
     geo={V:r.V,N:r.N,F:r.F,UV:r.UV,C:r.C,CR:r.CR};
-    cageCfg={rest:r.C,edges:r.SKIC,SKI:r.SKI,SKW:r.SKW,K:r.K,bounds:[r.V.reduce((a,v,i)=>i%3===0?Math.min(a,v):a,1e9),r.V.reduce((a,v,i)=>i%3===0?Math.max(a,v):a,-1e9),r.V.reduce((a,v,i)=>i%3===1?Math.min(a,v):a,1e9),r.V.reduce((a,v,i)=>i%3===1?Math.max(a,v):a,-1e9),r.V.reduce((a,v,i)=>i%3===2?Math.min(a,v):a,1e9),r.V.reduce((a,v,i)=>i%3===2?Math.max(a,v):a,-1e9)]};
-    cage=new XpbdCage({rest:r.C,edges:r.SKIC,compliance:item.stiffness,substeps:3,iterations:2});
+    // Use original baked normals at rest; deformation recomputes smooth normals each frame.
+    geo.N=r.N;
+    topo=buildCoarseTopology(r.V,r.F,r.C);
+    cageCfg={rest:r.C,SKI:r.SKI,SKW:r.SKW,K:r.K,bounds:[r.V.reduce((a,v,i)=>i%3===0?Math.min(a,v):a,1e9),r.V.reduce((a,v,i)=>i%3===0?Math.max(a,v):a,-1e9),r.V.reduce((a,v,i)=>i%3===1?Math.min(a,v):a,1e9),r.V.reduce((a,v,i)=>i%3===1?Math.max(a,v):a,-1e9),r.V.reduce((a,v,i)=>i%3===2?Math.min(a,v):a,1e9),r.V.reduce((a,v,i)=>i%3===2?Math.max(a,v):a,-1e9)]};
   } else {
     geo=buildItem(item,null);
     cageCfg=buildCage(item,geo);
-    cage=new XpbdCage({rest:cageCfg.rest,edges:cageCfg.edges,compliance:item.stiffness,substeps:3,iterations:2});
+    topo=buildCoarseTopology(geo.V,geo.F,cageCfg.rest);
   }
-  cage.plasticity=item.plasticity;
-  cage.gravity=-0.35;
-  cage.kShape=14.0;
-  cage.floorY=0.006;
-  active={item,geo,cageCfg,mesh:makeVao(geo,true),fill:makeVao(makeFilling(),false)};
-  const bag=buildPouch(cageCfg.bounds,item);
+  cage=new TopoSolver(topo,{
+    substeps:2, iterations:3,
+    compliance:item.shape==='croissant'?Math.max(1e-4,item.stiffness*3):Math.max(8e-5,item.stiffness*2.5),
+    bendCompliance:item.shape==='croissant'?Math.max(1e-3,item.stiffness*25):Math.max(5e-4,item.stiffness*12),
+    volCompliance:3e-7,
+    plasticity:item.plasticity*0.20,
+    bendPlasticity:item.plasticity*0.30,
+    shapeMemory:item.shape==='croissant'?0.055:item.shape==='friedegg'?0.09:0.08,
+    gravity:-0.25, damping:0.97, floorY:0.006, volume:true
+  });
+  active={item,geo,cageCfg,topo,mesh:makeVao(geo,true),fill:makeVao(makeFilling(),false)};
+  const bag=buildPouch(cageCfg.bounds,item,cageCfg.rest,topo.rest);
   pouch={...makeVao(bag,true),map:bag.map};
   damage=0;
   document.querySelectorAll('[data-item]').forEach(b=>b.classList.toggle('active',+b.dataset.item===idx));
@@ -231,33 +253,77 @@ async function selectItem(idx){
 
 function skin(){
   const {geo,cageCfg,mesh}=active;
+  if(active.item.shape==='croissant')return skinCroissant();
   const P=cage.pos, R=cageCfg.rest, {SKI,SKW,K}=cageCfg; const {V,N,UV,C,CR}=geo;
-  const dyn=mesh.dyn, nv=V.length/3;
+  const dyn=mesh.dyn, Vn=mesh.Vn, Nn=mesh.Nn, nv=V.length/3;
+  const strain=cage.strain;
   for(let i=0;i<nv;i++){
-    let dx=0,dy=0,dz=0;
-    const k=i*K,o=i*13;
+    let dx=0,dy=0,dz=0,ds=0;
+    const k=i*K,o=i*14;
     for(let j=0;j<K;j++){
-      const c=SKI[k+j]*3,w=SKW[k+j];
-      dx+=(P[c]-R[c])*w;dy+=(P[c+1]-R[c+1])*w;dz+=(P[c+2]-R[c+2])*w;
+      const c=SKI[k+j],w=SKW[k+j],c3=c*3;
+      dx+=(P[c3]-R[c3])*w;dy+=(P[c3+1]-R[c3+1])*w;dz+=(P[c3+2]-R[c3+2])*w;
+      ds+=strain[c]*w;
     }
-    dyn[o]=V[i*3]+dx;dyn[o+1]=V[i*3+1]+dy;dyn[o+2]=V[i*3+2]+dz;
-    dyn[o+3]=N[i*3];dyn[o+4]=N[i*3+1];dyn[o+5]=N[i*3+2];
+    const vx=V[i*3]+dx,vy=V[i*3+1]+dy,vz=V[i*3+2]+dz;
+    dyn[o]=vx;dyn[o+1]=vy;dyn[o+2]=vz;
+    Vn[i*3]=vx;Vn[i*3+1]=vy;Vn[i*3+2]=vz;
     dyn[o+6]=UV[i*2];dyn[o+7]=UV[i*2+1];
     dyn[o+8]=C[i*3];dyn[o+9]=C[i*3+1];dyn[o+10]=C[i*3+2];dyn[o+11]=CR[i*3];dyn[o+12]=CR[i*3+1];
+    dyn[o+13]=ds;
+  }
+  recomputeNormals(Vn,geo.F,Nn);
+  for(let i=0;i<nv;i++){
+    const o=i*14;
+    dyn[o+3]=Nn[i*3];dyn[o+4]=Nn[i*3+1];dyn[o+5]=Nn[i*3+2];
   }
   gl.bindBuffer(gl.ARRAY_BUFFER,mesh.vbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,dyn);
-  // bag follows cage displacement and inflates slightly when pressed
+  // Bag surface follows topological cage displacement; front/back bulge reacts to local pinch
   const pd=pouch.dyn,bp=pouch.geo.V,pm=pouch.map;
   const squeeze=pointer.down?pointer.squeeze:0;
   for(let i=0;i<pm.length;i++){
-    const c=pm[i]*3,o=i*13;
+    const c=pm[i]*3,o=i*14;
     const dx=P[c]-R[c],dy=P[c+1]-R[c+1],dz=P[c+2]-R[c+2];
-    pd[o]=bp[i*3]+dx*0.86;
-    pd[o+1]=bp[i*3+1]+dy*0.86+squeeze*0.010;
-    pd[o+2]=bp[i*3+2]+dz*0.86+squeeze*0.014;
+    pd[o]=bp[i*3]+dx*0.92;
+    pd[o+1]=bp[i*3+1]+dy*0.92+squeeze*0.008;
+    pd[o+2]=bp[i*3+2]+dz*0.92+squeeze*0.012;
     pd[o+3]=pouch.geo.N[i*3];pd[o+4]=pouch.geo.N[i*3+1];pd[o+5]=pouch.geo.N[i*3+2];
     pd[o+6]=pouch.geo.UV[i*2];pd[o+7]=pouch.geo.UV[i*2+1];
     pd[o+8]=pouch.geo.C[i*3];pd[o+9]=pouch.geo.C[i*3+1];pd[o+10]=pouch.geo.C[i*3+2];pd[o+11]=pouch.geo.CR[i*3];pd[o+12]=pouch.geo.CR[i*3+1];
+    pd[o+13]=0;
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER,pouch.vbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,pd);
+}
+
+function skinCroissant(){
+  const {geo,cageCfg,mesh}=active;
+  const P=cage.pos, R=cageCfg.rest, {SKI,SKW,K}=cageCfg;
+  const {V,N,UV,C,CR}=geo, dyn=mesh.dyn, Vn=mesh.Vn, Nn=mesh.Nn, nv=V.length/3, strain=cage.strain;
+  for(let i=0;i<nv;i++){
+    let dx=0,dy=0,dz=0,ds=0;
+    const k=i*K,o=i*14;
+    for(let j=0;j<K;j++){
+      const c=SKI[k+j],w=SKW[k+j],c3=c*3;
+      dx+=(P[c3]-R[c3])*w;dy+=(P[c3+1]-R[c3+1])*w;dz+=(P[c3+2]-R[c3+2])*w;
+      ds+=strain[c]*w;
+    }
+    const vx=V[i*3]+dx,vy=V[i*3+1]+dy,vz=V[i*3+2]+dz;
+    dyn[o]=vx;dyn[o+1]=vy;dyn[o+2]=vz;
+    Vn[i*3]=vx;Vn[i*3+1]=vy;Vn[i*3+2]=vz;
+    dyn[o+6]=UV[i*2];dyn[o+7]=UV[i*2+1];
+    dyn[o+8]=C[i*3];dyn[o+9]=C[i*3+1];dyn[o+10]=C[i*3+2];dyn[o+11]=CR[i*3];dyn[o+12]=CR[i*3+1];
+    dyn[o+13]=ds;
+  }
+  for(let i=0;i<nv;i++){const o=i*14;dyn[o+3]=N[i*3];dyn[o+4]=N[i*3+1];dyn[o+5]=N[i*3+2];}
+  gl.bindBuffer(gl.ARRAY_BUFFER,mesh.vbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,dyn);
+  const pd=pouch.dyn,bp=pouch.geo.V,pm=pouch.map,squeeze=pointer.down?pointer.squeeze:0;
+  for(let i=0;i<pm.length;i++){
+    const c=pm[i]*3,o=i*14;
+    const dx=P[c]-R[c],dy=P[c+1]-R[c+1],dz=P[c+2]-R[c+2];
+    pd[o]=bp[i*3]+dx*0.92;pd[o+1]=bp[i*3+1]+dy*0.92+squeeze*0.008;pd[o+2]=bp[i*3+2]+dz*0.92+squeeze*0.012;
+    pd[o+3]=pouch.geo.N[i*3];pd[o+4]=pouch.geo.N[i*3+1];pd[o+5]=pouch.geo.N[i*3+2];
+    pd[o+6]=pouch.geo.UV[i*2];pd[o+7]=pouch.geo.UV[i*2+1];
+    pd[o+8]=pouch.geo.C[i*3];pd[o+9]=pouch.geo.C[i*3+1];pd[o+10]=pouch.geo.C[i*3+2];pd[o+11]=pouch.geo.CR[i*3];pd[o+12]=pouch.geo.CR[i*3+1];pd[o+13]=0;
   }
   gl.bindBuffer(gl.ARRAY_BUFFER,pouch.vbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,pd);
 }
@@ -268,6 +334,8 @@ function screenToWorld(px,py){
   const eye=[Math.sin(camera.yaw)*Math.cos(camera.pitch)*camera.dist,
              camera.target[1]+Math.sin(camera.pitch)*camera.dist,
              Math.cos(camera.yaw)*Math.cos(camera.pitch)*camera.dist];
+  const B=active.cageCfg.bounds;
+  const frontZ=(B[4]+B[5])*0.5;
   const f=[camera.target[0]-eye[0],camera.target[1]-eye[1],camera.target[2]-eye[2]];
   let fl=Math.hypot(...f);f[0]/=fl;f[1]/=fl;f[2]/=fl;
   const r=[f[2],0,-f[0]];let rl=Math.hypot(...r)||1;r[0]/=rl;r[2]/=rl;
@@ -275,27 +343,34 @@ function screenToWorld(px,py){
   const t=Math.tan(fov/2);
   const dir=[f[0]+r[0]*ndc[0]*t*asp+u[0]*ndc[1]*t,f[1]+r[1]*ndc[0]*t*asp+u[1]*ndc[1]*t,f[2]+r[2]*ndc[0]*t*asp+u[2]*ndc[1]*t];
   const dl=Math.hypot(...dir);dir[0]/=dl;dir[1]/=dl;dir[2]/=dl;
-  const planeY=0.22;
-  const s=(planeY-eye[1])/(dir[1]||-1e-5);
-  return [eye[0]+dir[0]*s,planeY,eye[2]+dir[2]*s];
+  const planeZ=frontZ;
+  const s=(planeZ-eye[2])/(dir[2]||-1e-5);
+  return [eye[0]+dir[0]*s,eye[1]+dir[1]*s,planeZ];
 }
 function contactForPointer(){
   if(!pointer.down)return null;
   const R=active.cageCfg.rest;
-  const x=pointer.wx,z=pointer.wz,r=0.16+pointer.squeeze*0.05;
-  const push=0.020+pointer.squeeze*0.042;
-  return (p,n)=>{
-    const R2=r*r;
-    for(let i=0;i<n;i++){
-      const k=i*3,dx=p[k]-x,dz=p[k+2]-z;
-      const q=(dx*dx+dz*dz)/R2;
-      if(q>=1)continue;
-      const w=(1-q)*(1-q);
-      p[k]-=dx*0.035*w;p[k+2]-=dz*0.035*w;
-      const floor=Math.max(0.006,R[k+1]*0.45);
-      p[k+1]=Math.max(floor,p[k+1]-push*0.28*w);
-    }
-  };
+  const x=pointer.wx,z=pointer.wz;
+  const B=active.cageCfg.bounds;
+  const midY=(B[2]+B[3])*0.52, midZ=(B[4]+B[5])*0.5;
+  const px=Math.max(B[0]+0.06,Math.min(B[1]-0.06,x));
+  const gap=0.165-pointer.squeeze*0.062;
+  const SZ=(B[4]+B[5])*0.5;
+  // Two opposing finger pads pinch from front and back through the bag,
+  // plus a thumb pad pressing down at the pointer location: local topological
+  // deformation with volume conservation instead of a uniform vertical squash.
+  const fR=0.15+pointer.squeeze*0.03;
+  const sh=active.item.shape;
+  // Local pinch between two fingers plus a compliant backstop behind the bag.
+  // The backstop is soft so flat items don't fold in half; the item's volume
+  // constraint pushes the bulge sideways like a real squishy toy.
+  const front=sphereContact(px,midY+0.02,midZ+gap+fR,0.15+pointer.squeeze*0.025,0.75,0.10);
+  const backRadius=0.28;
+  const backZ=sh==='croissant'?Math.max(B[4],midZ-gap-fR-backRadius+0.10):midZ-B[5]*0.42;
+  const back=sphereContact(px,midY+0.02,backZ,backRadius,sh==='croissant'?0.45:0.62,0.08);
+  // Fingers bracket the pinch point horizontally so dough folds into creases
+  // instead of flattening into a single central plateau.
+  return (p,q,n,h)=>{front(p,q,n,h);back(p,q,n,h);};
 }
 
 function audio(kind,intensity){
@@ -399,14 +474,6 @@ function render(){
   gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
   gl.depthMask(false);
   if(pouchOn)drawMesh(pouch,pouch.count,gl.TRIANGLES,{...common,uMode:1});
-  const burst=fillOn?Math.max(0,damage-0.18):0;
-  const sc=(item.shape==='croissant'?0.55:0.62)+burst*(item.shape==='croissant'?0.9:1.2);
-  const ty=item.shape==='egg'?0.02:0.0;
-  const fsc=sc*(item.shape==='egg'?0.72:1.0);
-  const fillModel=new Float32Array([fsc,0,0,0, 0,fsc,0,0, 0,0,fsc,0, 0,ty,0,1]);
-  const model=new Float32Array([sc,0,0,0, 0,sc,0,0, 0,0,sc,0, 0,ty,0,1]);
-  const fillAlpha=fillOn?(item.shape==='croissant'?Math.min(0.22,burst*0.45):Math.min(0.42,burst*0.9)):0.0;
-  drawMesh(active.fill,active.fill.count,gl.TRIANGLES,{...common,uModel:fillModel,uMode:2,uFillAlpha:fillAlpha});
   gl.depthMask(true);gl.disable(gl.BLEND);
 }
 
@@ -415,15 +482,13 @@ function loop(now){
   fps=fps*0.9+(1/Math.max(dt,1e-4))*0.1;
   if(active){
     frame++;
-    if(frame%2===1){
-      const contacts=[];
-      const c=contactForPointer();if(c)contacts.push(c);
-      cage.step(dt*2,contacts);
-      skin();
-    }
+    const contacts=[];
+    const c=contactForPointer();if(c)contacts.push(c);
+    cage.step(dt,contacts);
+    skin();
     render();
-    if(pointer.down)damage=Math.min(1,damage+dt*(0.24+pointer.squeeze*0.55));
-    else damage=Math.max(0,damage-dt*0.03);
+    if(pointer.down)damage=Math.min(1,damage+dt*(0.18+pointer.squeeze*0.35));
+    else damage=Math.max(0,damage-dt*0.02);
     $('fps').textContent=`${Math.round(fps)} FPS`;
   }
   requestAnimationFrame(loop);
@@ -480,6 +545,6 @@ function resize(){
   resize();window.addEventListener('resize',resize);
 
   bindUI();
-  window.__app={selectItem,get cage(){return cage},get damage(){return damage},set damage(v){damage=v},get pointer(){return pointer},get camera(){return camera},ITEMS};
+  window.__app={selectItem,get active(){return active},get pouch(){return pouch},get cage(){return cage},get damage(){return damage},set damage(v){damage=v},get pointer(){return pointer},get camera(){return camera},ITEMS};
   requestAnimationFrame(loop);
 })();
