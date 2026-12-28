@@ -1,0 +1,14 @@
+node_modules/
+assets/models/
+assets/textures/
+research/pdf/
+research/cuipi-nienie/
+research/prism-holo-pack/
+research/*.png
+research/papers.json
+research/papers_all.json
+research/papers.md
+research/selected_papers.json
+research/todo_pdfs.json
+research/canon.json
+*.log

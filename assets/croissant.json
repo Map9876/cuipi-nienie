@@ -1,0 +1,32 @@
+{
+  "name": "Hunyuan 牛角包 / Croissant",
+  "vertices": 32093,
+  "faces": 64184,
+  "cageNodes": 2807,
+  "cageEdges": 39010,
+  "bounds": {
+    "min": [
+      -0.5899999737739563,
+      0.0,
+      -0.2672823667526245
+    ],
+    "max": [
+      0.5899999737739563,
+      0.4036152958869934,
+      0.2672823667526245
+    ]
+  },
+  "textures": [
+    "croissant_0.webp",
+    "croissant_1.webp",
+    "croissant_2.webp"
+  ],
+  "binary": "croissant.bin",
+  "bytes": 3169944,
+  "sourceHigh": "high_20261228100708_81fee9d9.glb",
+  "sourceLow": "low_20261228101327_b0af0ce5.glb",
+  "highVertices": 1031559,
+  "highFaces": 1999936,
+  "topologyNote": "High-poly: 87 open shells, 63008 boundary edges, UV-seam duplicated vertices (1,031,559 unique positions, avg valence 5.82, max 12) — directly using it for PBD collision is unstable; low-poly 64,184 faces with 4 non-manifold edges serves as render surface and cage driver.",
+  "textureMapping": "cylindrical unwrap around croissant long axis with per-face seam unwrapping"
+}
