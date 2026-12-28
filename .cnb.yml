@@ -1,0 +1,19 @@
+# CNB -> GitHub 实时镜像：从 kfc50/key 的 envs.yml 导入 GIT_PASSWORD。
+# 每次 main push 同步到 GitHub 仓库的 main 与 gh-pages（GitHub Pages 站点）。
+main:
+  push:
+    - name: sync-to-github
+      lock:
+        key: github-sync
+        wait: true
+        timeout: 600
+        expires: 3600
+      imports: https://cnb.cool/kfc50/key/-/blob/main/envs.yml
+      docker:
+        image: node:20
+      stages:
+        - name: sync-github
+          script: |
+            set -e
+            test -n "$GIT_PASSWORD" || { echo "GIT_PASSWORD missing"; exit 1; }
+            node scripts/sync-github.mjs

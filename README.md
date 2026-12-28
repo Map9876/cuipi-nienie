@@ -1,5 +1,13 @@
 # 啊捏 · Squish Lab
 
+## 在线体验与仓库
+
+- **CNB 仓库（主仓）**：https://cnb.cool/kfc50/nienie
+- **GitHub Pages（实时预览）**：https://map9876.github.io/cuipi-nienie/
+- **GitHub 镜像仓库**：https://github.com/Map9876/cuipi-nienie
+
+CNB `main` 每次推送都会由 `.cnb.yml` 自动同步到 GitHub 的 `main` 与 `gh-pages` 分支，Pages 站点实时更新。同步配置位于 `gh` 分支，凭据通过 `imports` 从 `kfc50/key` 的 `envs.yml` 注入 `GIT_PASSWORD`。
+
 网页端「捏胶玩具」原型：塑料袋/薄膜外包装 + 粘液夹心 + XPBD 软体形变 + 高模烘焙 PBR 贴图 + 材质预设。
 
 ## 运行
