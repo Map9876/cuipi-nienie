@@ -49,7 +49,7 @@ export class XpbdCage {
         const k = i*3;
         q[k]=p[k]; q[k+1]=p[k+1]; q[k+2]=p[k+2];
         // gentle shape-memory spring toward rest (keeps croissant from collapsing)
-        const kShape = 0.55;
+        const kShape = this.kShape ?? 0.55;
         v[k]   += (R[k]  -p[k]  )*kShape*h;
         v[k+1] += (R[k+1]-p[k+1])*kShape*h;
         v[k+2] += (R[k+2]-p[k+2])*kShape*h + this.gravity*h;
