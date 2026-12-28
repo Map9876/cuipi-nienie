@@ -1,27 +1,26 @@
-// 啊捏 · Squish Lab — WebGL2 realtime squishy toy renderer
-// XPBD cage + skinning + thin-film pouch + slime + fracture + material presets
+// 啊捏 · Squish Lab — WebGL2 squishy toy: solid croissant + separate plastic bag + XPBD
 import {XpbdCage} from './xpbd.js';
 import {VS, FS} from './renderer.js';
 
 const $ = id => document.getElementById(id);
 const canvas = $('gl');
 const gl = canvas.getContext('webgl2', {antialias:false, alpha:false, preserveDrawingBuffer:true});
-if (!gl) { document.body.innerHTML = '<h2 style="color:#fff;padding:40px">需要 WebGL2 浏览器（Chrome / Edge）</h2>'; throw new Error('no webgl2'); }
+if (!gl) { document.body.innerHTML = '<h2 style="padding:40px">需要 WebGL2 浏览器（Chrome / Edge）</h2>'; throw new Error('no webgl2'); }
 
 const MATERIAL_ORDER = ["croissant","chocolate","mochi","gummy"];
 const MATERIALS = {
-  croissant: {label:'牛角包 · 酥皮', roughness:1.0, tint:[1,1,1], compliance:3.0e-5, plasticity:0.015, pouch:true, slimeRGB:[0.92,0.55,0.22], ideal:0.9, sound:'crisp'},
-  chocolate: {label:'仿巧克力 · 脆壳', roughness:0.72, tint:[0.46,0.27,0.18], compliance:8e-6, plasticity:0.045, pouch:true, slimeRGB:[0.24,0.10,0.06], ideal:0.35, sound:'snap'},
-  mochi:     {label:'麻薯 · 软糯', roughness:1.25, tint:[0.98,0.91,0.86], compliance:9e-5, plasticity:0.002, pouch:true, slimeRGB:[0.95,0.90,0.84], ideal:0.65, sound:'squish'},
-  gummy:     {label:'软糖 · 弹胶', roughness:0.55, tint:[0.92,0.28,0.42], compliance:2.2e-5, plasticity:0.0, pouch:false, slimeRGB:[1.0,0.32,0.46], ideal:0.4, sound:'boing'},
+  croissant: {label:'牛角包 · 酥皮', roughness:1.0, tint:[1,1,1], compliance:3.0e-5, plasticity:0.015, slimeRGB:[0.92,0.55,0.22], sound:'crisp'},
+  chocolate: {label:'仿巧克力 · 脆壳', roughness:0.72, tint:[0.46,0.27,0.18], compliance:8e-6, plasticity:0.045, slimeRGB:[0.24,0.10,0.06], sound:'snap'},
+  mochi:     {label:'麻薯 · 软糯', roughness:1.25, tint:[0.98,0.91,0.86], compliance:9e-5, plasticity:0.002, slimeRGB:[0.95,0.90,0.84], sound:'squish'},
+  gummy:     {label:'软糖 · 弹胶', roughness:0.55, tint:[0.92,0.28,0.42], compliance:2.2e-5, plasticity:0.0, slimeRGB:[1.0,0.32,0.46], sound:'boing'},
 };
 let matKey = 'croissant';
-let rig, cage, mesh, pouch, pouchVao, pouchCount;
+let rig, cage, mesh, pouch, pouchVao, pouchCount, pouchMap, pouchInv;
 let program, sceneTex, sceneFbo, sceneDepth, quadVao;
-let camera = {yaw:0.38, pitch:0.42, dist:1.85, target:[0,0.20,0]};
-let pointer = {down:false, x:0, y:0, wx:0, wy:0, wz:0, squeeze:0, pinch:0};
-let damage = 0, slimeAmt = 0.35, pouchOn = true, slimeOn = true, showWire = false;
-let frame = 0, fps = 0, lastT = performance.now();
+let camera = {yaw:-0.62, pitch:0.30, dist:1.75, target:[0,0.20,0]};
+let pointer = {down:false, x:0, y:0, wx:0, wy:0, wz:0, squeeze:0};
+let damage = 0, slimeAmt = 0.35, pouchOn = true, slimeOn = true;
+let fps = 0, lastT = performance.now(), frame = 0;
 
 function compile(type, src) {
   const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
@@ -48,6 +47,91 @@ const mat4 = {
   }
 };
 
+// Build an enclosing pillowy plastic bag around the object, with loose top ridge and flat bottom.
+// Key: it is a separate mesh, not a copy of the croissant surface.
+function buildPouch(V,N,C){
+  // horizontal sample footprint around croissant cage
+  let minX=1e9,maxX=-1e9,minZ=1e9,maxZ=-1e9,maxY=0;
+  for(let i=0;i<C.length;i+=3){
+    minX=Math.min(minX,C[i]);maxX=Math.max(maxX,C[i]);
+    minZ=Math.min(minZ,C[i+2]);maxZ=Math.max(maxZ,C[i+2]);
+    maxY=Math.max(maxY,C[i+1]);
+  }
+  const cx=(minX+maxX)/2, cz=(minZ+maxZ)/2;
+  const a=(maxX-minX)/2+0.055, b=(maxZ-minZ)/2+0.055;
+  const H=maxY+0.085;
+  const NA=36, NZ=7, NL=6; // angular, side vertical, lid radial
+  const verts=[], faces=[];
+  const add=(x,y,z)=>{verts.push(x,y,z);return verts.length/3-1;};
+  // side wall rings from bottom to top, plus slight crinkle in radial direction
+  const rings=[];
+  for(let j=0;j<=NZ;j++){
+    const t=j/NZ;
+    const y=0.001+t*H;
+    const shrink=1.-0.16*Math.pow(Math.max(0,t-0.55)/0.45,1.6);
+    const ring=[];
+    for(let i=0;i<NA;i++){
+      const th=i/NA*Math.PI*2;
+      const cr=1.+0.022*Math.sin(th*7+t*4)+0.014*Math.sin(th*13-t*9);
+      const x=cx+Math.cos(th)*a*shrink*cr;
+      const z=cz+Math.sin(th)*b*shrink*cr;
+      ring.push(add(x,y,z));
+    }
+    rings.push(ring);
+  }
+  for(let j=0;j<NZ;j++)for(let i=0;i<NA;i++){
+    const i2=(i+1)%NA;
+    faces.push(rings[j][i],rings[j][i2],rings[j+1][i2], rings[j][i],rings[j+1][i2],rings[j+1][i]);
+  }
+  // puffy top lid: rings from outer top edge to center ridge, with slight sealed crimp at center
+  let prev=rings[NZ];
+  for(let r=1;r<=NL;r++){
+    const s=1-r/NL;
+    const ring=[];
+    for(let i=0;i<NA;i++){
+      const th=i/NA*Math.PI*2;
+      const x=cx+Math.cos(th)*a*0.84*s;
+      const z=cz+Math.sin(th)*b*0.84*s;
+      const puff=0.032*Math.sin(s*Math.PI)+0.010*Math.sin(th*9+s*12);
+      ring.push(add(x,H+puff,z));
+    }
+    for(let i=0;i<NA;i++){
+      const i2=(i+1)%NA;
+      faces.push(prev[i],prev[i2],ring[i2], prev[i],ring[i2],ring[i]);
+    }
+    prev=ring;
+  }
+  // flat bottom cap (avoid z-fighting with table)
+  const botCenter=add(cx,0.001,cz);
+  for(let i=0;i<NA;i++) faces.push(botCenter,rings[0][(i+1)%NA],rings[0][i]);
+
+  const nv=verts.length/3;
+  const P=new Float32Array(verts), F=new Uint32Array(faces), Nrm=new Float32Array(nv*3);
+  // smooth normals
+  for(let f=0;f<F.length;f+=3){
+    const a=F[f]*3,b=F[f+1]*3,c=F[f+2]*3;
+    const ux=P[b]-P[a],uy=P[b+1]-P[a+1],uz=P[b+2]-P[a+2];
+    const vx=P[c]-P[a],vy=P[c+1]-P[a+1],vz=P[c+2]-P[a+2];
+    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+    for(const o of [a,b,c]){Nrm[o]+=nx;Nrm[o+1]+=ny;Nrm[o+2]+=nz;}
+  }
+  for(let i=0;i<nv*3;i+=3){const l=Math.hypot(Nrm[i],Nrm[i+1],Nrm[i+2])||1;Nrm[i]/=l;Nrm[i+1]/=l;Nrm[i+2]/=l;}
+
+  // map each pouch vertex to nearest cage node (1-bone) for fast deformation
+  const map=new Uint16Array(nv), inv=new Float32Array(nv);
+  for(let i=0;i<nv;i++){
+    let best=0,bd=1e9;
+    for(let j=0;j<C.length;j+=3){
+      const dx=P[i*3]-C[j],dy=P[i*3+1]-C[j+1],dz=P[i*3+2]-C[j+2];
+      const d=dx*dx+dy*dy+dz*dz;
+      if(d<bd){bd=d;best=j/3;}
+    }
+    map[i]=best;
+    inv[i]=Math.sqrt(bd);
+  }
+  return {P,Nrm,F,map,inv,cx,cz,a,b,H};
+}
+
 async function loadRig(){
   const manifest=await (await fetch('assets/croissant.json')).json();
   const buf=await (await fetch('assets/croissant.bin')).arrayBuffer();
@@ -59,10 +143,10 @@ async function loadRig(){
   const C=take(Float32Array,nc*3), CE=take(Uint32Array,ne*2);
   const SKI=take(Uint16Array,nv*K), SKW=take(Float32Array,nv*K), UV=take(Float32Array,nv*2);
   rig={nv,nf,nc,ne,K,V,N,F,C,CE,SKI,SKW,UV,manifest};
-  cage=new XpbdCage({rest:C,edges:CE,compliance:MATERIALS[matKey].compliance,substeps:6,iterations:2});
+  // physics runs at 30 Hz; 3 substeps x 2 iterations keeps croissant responsive without melting CPU
+  cage=new XpbdCage({rest:C,edges:CE,compliance:MATERIALS[matKey].compliance,substeps:3,iterations:2});
   cage.plasticity=MATERIALS[matKey].plasticity;
 
-  // interleave dynamic vertex buffer: pos(3), normal(3), uv(2), stress(1) = 9 floats
   const dyn=new Float32Array(nv*9);
   for(let i=0;i<nv;i++){dyn[i*9+3]=N[i*3];dyn[i*9+4]=N[i*3+1];dyn[i*9+5]=N[i*3+2];dyn[i*9+6]=UV[i*2];dyn[i*9+7]=UV[i*2+1];}
   const vao=gl.createVertexArray(); gl.bindVertexArray(vao);
@@ -74,23 +158,22 @@ async function loadRig(){
   const ebo=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ebo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,F,gl.STATIC_DRAW);
   mesh={vao,vbo,ebo,dyn};
 
-  // pouch: slightly inflated convex hull-ish copy of the croissant surface (expanded along normals)
-  const pv=new Float32Array(nv*9);
-  for(let i=0;i<nv;i++){
-    const k=i*3;
-    pv[i*9]=V[k]+N[k]*0.024; pv[i*9+1]=Math.max(0.002,V[k+1]+N[k+1]*0.024); pv[i*9+2]=V[k+2]+N[k+2]*0.024;
-    pv[i*9+3]=N[k];pv[i*9+4]=N[k+1];pv[i*9+5]=N[k+2];
-    pv[i*9+6]=UV[i*2];pv[i*9+7]=UV[i*2+1];
+  // separate enclosing bag
+  const bag=buildPouch(V,N,C);
+  pouchMap=bag.map; pouchInv=bag.inv;
+  const pv=new Float32Array(bag.P.length/3*9);
+  for(let i=0;i<pv.length/9;i++){
+    pv[i*9]=bag.P[i*3];pv[i*9+1]=bag.P[i*3+1];pv[i*9+2]=bag.P[i*3+2];
+    pv[i*9+3]=bag.Nrm[i*3];pv[i*9+4]=bag.Nrm[i*3+1];pv[i*9+5]=bag.Nrm[i*3+2];
   }
   const pvao=gl.createVertexArray();gl.bindVertexArray(pvao);
   const pvbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,pvbo);gl.bufferData(gl.ARRAY_BUFFER,pv.byteLength,gl.DYNAMIC_DRAW);
   gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,stride,0);
   gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,stride,12);
   gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,stride,24);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ebo);
-  pouchVao=pvao; pouchCount=nf*3; pouch={vao:pvao,vbo:pvbo,dyn:pv};
+  const pebo=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,pebo);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,bag.F,gl.STATIC_DRAW);
+  pouchVao=pvao; pouchCount=bag.F.length; pouch={vao:pvao,vbo:pvbo,dyn:pv,rest:bag.P,nrm:bag.Nrm,ebo:pebo};
 
-  // textures
   const loadTex=(url,srgb)=>new Promise((res,rej)=>{
     const img=new Image(); img.onload=()=>{
       const t=gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D,t);
@@ -106,7 +189,6 @@ async function loadRig(){
     loadTex('assets/croissant_0.webp',true),loadTex('assets/croissant_1.webp',false),loadTex('assets/croissant_2.webp',false)
   ]);
   rig.tex={albedo,orm,normalTex};
-  $('hud').textContent=`${rig.nv.toLocaleString()} 顶点 · ${rig.nf.toLocaleString()} 三角面 · ${rig.nc} 物理笼节点 · ${rig.ne.toLocaleString()} 约束`;
 }
 
 function makeSceneFbo(w,h){
@@ -122,61 +204,42 @@ function makeSceneFbo(w,h){
   gl.bindFramebuffer(gl.FRAMEBUFFER,null);
 }
 
-// skinning: 4-bone LBS from cage positions + recompute smooth normals
+// skinning: rigid cage displacement per vertex (fast, avoids normal recomputation over 64k faces)
 function skin(){
-  const {nv,K,V,N,SKI,SKW,dyn}={...rig,...mesh};
-  const P=cage.pos;
-  // zero dynamic positions & normals
-  const dynN=dyn;
-  dyn.fill(0);
-    for(let i=0;i<nv;i++){
-    let x=0,y=0,z=0;
+  const {nv,K,V,N,SKI,SKW,UV}=rig;
+  const P=cage.pos, C=rig.C, dyn=mesh.dyn;
+  for(let i=0;i<nv;i++){
+    let dx=0,dy=0,dz=0;
     const k=i*K, o=i*9;
     for(let j=0;j<K;j++){
-      const w=SKW[k+j], c=SKI[k+j]*3;
-      x+=P[c]*w; y+=P[c+1]*w; z+=P[c+2]*w;
+      const c=SKI[k+j]*3, w=SKW[k+j];
+      dx+=(P[c]-C[c])*w; dy+=(P[c+1]-C[c+1])*w; dz+=(P[c+2]-C[c+2])*w;
     }
-    dynN[o]=x; dynN[o+1]=y; dynN[o+2]=z;
-    dynN[o+3]=N[i*3]; dynN[o+4]=N[i*3+1]; dynN[o+5]=N[i*3+2];
-    dynN[o+6]=rig.UV[i*2]; dynN[o+7]=rig.UV[i*2+1];
-    dynN[o+8]=0;
-  }
-  // normals from face cross-products accumulated into vertex normals (deformed space)
-  const F=rig.F;
-    // reuse a temp normal accumulator
-  if(!skin.acc) skin.acc=new Float32Array(nv*3);
-  const acc=skin.acc; acc.fill(0);
-  for(let f=0;f<F.length;f+=3){
-    const a=F[f]*9,b=F[f+1]*9,c=F[f+2]*9;
-    const ux=dyn[b]-dyn[a],uy=dyn[b+1]-dyn[a+1],uz=dyn[b+2]-dyn[a+2];
-    const vx=dyn[c]-dyn[a],vy=dyn[c+1]-dyn[a+1],vz=dyn[c+2]-dyn[a+2];
-    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
-    for(const o of [a,b,c]){acc[o]+=nx;acc[o+1]+=ny;acc[o+2]+=nz;}
-  }
-  for(let i=0;i<nv;i++){
-    const o=i*9,l=Math.hypot(acc[o],acc[o+1],acc[o+2])||1;
-    dyn[o+3]=acc[o]/l;dyn[o+4]=acc[o+1]/l;dyn[o+5]=acc[o+2]/l;
-    let s=0;const k=i*K;
-    for(let j=0;j<K;j++) s+=cage.stress[SKI[k+j]]*SKW[k+j];
+    dyn[o]=V[i*3]+dx; dyn[o+1]=V[i*3+1]+dy; dyn[o+2]=V[i*3+2]+dz;
+    dyn[o+3]=N[i*3];dyn[o+4]=N[i*3+1];dyn[o+5]=N[i*3+2];
+    dyn[o+6]=UV[i*2];dyn[o+7]=UV[i*2+1];
+    let s=0; for(let j=0;j<K;j++) s+=cage.stress[SKI[k+j]]*SKW[k+j];
     dyn[o+8]=Math.min(1,s*7);
   }
   gl.bindBuffer(gl.ARRAY_BUFFER,mesh.vbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,dyn);
-  // pouch follows smoothed skin with slight offset
-  const pd=pouch.dyn;
-  for(let i=0;i<nv*9;i++) pd[i]=dyn[i];
-  for(let i=0;i<nv;i++){
-    const o=i*9, p=o*0+1;
-    pd[o]+=dyn[o+3]*0.028;
-    pd[o+1]=Math.max(0.001,dyn[o+1]+dyn[o+4]*0.028);
-    pd[o+2]+=dyn[o+5]*0.028;
+
+  // bag deforms with cage: follows body displacement + inflation from squeeze
+  const pd=pouch.dyn, bp=pouch.rest, P0=cage.pos;
+  const squeeze=pointer.down?pointer.squeeze:0;
+  const inflate=0.016+squeeze*0.014;
+  const n=pouchMap.length;
+  for(let i=0;i<n;i++){
+    const c=pouchMap[i]*3, o=i*9;
+    const dx=P0[c]-C[c], dy=P0[c+1]-C[c+1], dz=P0[c+2]-C[c+2];
+    pd[o]=bp[i*3]+dx*0.92;
+    pd[o+1]=Math.max(0.001,bp[i*3+1]+dy*0.92+inflate*0.35);
+    pd[o+2]=bp[i*3+2]+dz*0.92;
+    pd[o+3]=pouch.nrm[i*3];pd[o+4]=pouch.nrm[i*3+1];pd[o+5]=pouch.nrm[i*3+2];
   }
   gl.bindBuffer(gl.ARRAY_BUFFER,pouch.vbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,pd);
 }
 
-// project screen pointer onto object plane using inverse view-projection
-let VP=mat4.ident();
 function screenToWorld(px,py){
-  // ray through pixel, intersect horizontal plane y=0.20 (approx croissant center)
   const asp=canvas.width/canvas.height, fov=0.72;
   const ndc=[px*2-1, 1-py*2];
   const eye=[Math.sin(camera.yaw)*Math.cos(camera.pitch)*camera.dist,
@@ -197,7 +260,7 @@ function screenToWorld(px,py){
 function contactForPointer(){
   if(!pointer.down) return null;
   const x=pointer.wx, z=pointer.wz, r=0.13+pointer.squeeze*0.06;
-  const depth=0.14+pointer.squeeze*0.16; // press down from top
+  const depth=0.14+pointer.squeeze*0.16;
   return (p,n,h)=>{
     const R2=r*r;
     for(let i=0;i<n;i++){
@@ -205,7 +268,6 @@ function contactForPointer(){
       const dx=p[k]-x, dz=p[k+2]-z;
       const q=(dx*dx+dz*dz)/R2;
       if(q>=1) continue;
-      // top-down squeeze: compress toward table, lateral bulge allowed by XPBD distance constraints
       const w=(1-q)*(1-q);
       const cap=0.395-depth*w;
       if(p[k+1]>cap) p[k+1]=cap;
@@ -230,12 +292,13 @@ function audio(kind, intensity){
   }catch(e){}
 }
 
+const uniformsCache=new Map();
 function drawMesh(vao,count,mode,uniforms){
   gl.useProgram(program);
   gl.bindVertexArray(vao);
-  if(vao.indices) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,vao.indices);
   for(const [k,v] of Object.entries(uniforms)){
-    const loc=gl.getUniformLocation(program,k);
+    let loc=uniformsCache.get(k);
+    if(loc===undefined){loc=gl.getUniformLocation(program,k);uniformsCache.set(k,loc);}
     if(loc===null) continue;
     if(v instanceof Float32Array){
       if(v.length===16) gl.uniformMatrix4fv(loc,false,v);
@@ -258,43 +321,33 @@ function render(){
              Math.cos(camera.yaw)*Math.cos(camera.pitch)*camera.dist];
   const proj=mat4.perspective(0.72,asp,0.05,20);
   const view=mat4.lookAt(eye,camera.target,[0,1,0]);
-  VP=mat4.mul(proj,view);
-  const model=mat4.ident();
   const light=[-0.45,0.82,0.52];
-  const common={uProj:proj,uView:view,uModel:model,uCam:new Float32Array(eye),uLightDir:new Float32Array(light),
+  const common={uProj:proj,uView:view,uModel:mat4.ident(),uCam:new Float32Array(eye),uLightDir:new Float32Array(light),
     uResolution:new Float32Array([w,h]),uTime:performance.now()/1000};
-
-  // Pass 1: opaque body + floor into offscreen scene texture (for screen-space refraction)
-  gl.bindFramebuffer(gl.FRAMEBUFFER,sceneFbo);
-  gl.viewport(0,0,w,h);
-  gl.clearColor(0.09,0.09,0.105,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-  gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
-  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D,null);
   const M=MATERIALS[matKey];
   const bindBodyTex=()=>{gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,rig.tex.albedo);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,rig.tex.orm);gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,rig.tex.normalTex);};
   const clearBodyTex=()=>{gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,null);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,null);gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,null);};
-  bindBodyTex();
-  drawMesh(mesh.vao,rig.nf*3,gl.TRIANGLES,{...common,uMode:0,uTint:new Float32Array([...M.tint,M.roughness]),uDamage:damage,uIdeal:M.ideal,uMat:MATERIAL_ORDER.indexOf(matKey)});
-  // floor quad
-  const fvao=makeFloor();
-  clearBodyTex();
-  drawMesh(fvao,6,gl.TRIANGLES,{...common,uMode:3,uTint:new Float32Array([1,1,1,1]),uDamage:0,uIdeal:0});
 
-  // Pass 2: transparent pouch & slime to screen
-  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  // pass 1: opaque body + white floor -> scene texture for bag/slime refraction
+  gl.bindFramebuffer(gl.FRAMEBUFFER,sceneFbo);
   gl.viewport(0,0,w,h);
-  gl.clearColor(0.09,0.09,0.105,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-  // copy opaque pass
-  gl.bindFramebuffer(gl.READ_FRAMEBUFFER,sceneFbo);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
+  gl.clearColor(0.968,0.968,0.960,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D,null);
+  bindBodyTex();
+  drawMesh(mesh.vao,rig.nf*3,gl.TRIANGLES,{...common,uMode:0,uTint:new Float32Array([...M.tint,M.roughness]),uDamage:damage,uIdeal:0,uMat:MATERIAL_ORDER.indexOf(matKey)});
+  clearBodyTex();
+  drawMesh(makeFloor(),6,gl.TRIANGLES,{...common,uMode:3,uTint:new Float32Array([1,1,1,1]),uDamage:0,uIdeal:0});
+
+  // pass 2: composite + translucent filling + separate bag
   gl.bindFramebuffer(gl.READ_FRAMEBUFFER,sceneFbo);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
   gl.blitFramebuffer(0,0,w,h,0,0,w,h,gl.COLOR_BUFFER_BIT,gl.NEAREST);
   gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+  gl.viewport(0,0,w,h);
   gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D,sceneTex);
-  clearBodyTex();
   gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
   gl.depthMask(false);
-  if(slimeOn) drawMesh(mesh.vao,rig.nf*3,gl.TRIANGLES,{...common,uMode:4,uTint:new Float32Array([...M.slimeRGB,slimeAmt]),uDamage:damage,uIdeal:0,uMat:MATERIAL_ORDER.indexOf(matKey)});
-  if(pouchOn) drawMesh(pouch.vao,pouchCount,gl.TRIANGLES,{...common,uMode:1,uTint:new Float32Array([1,1,1,1]),uDamage:damage,uIdeal:M.ideal,uMat:MATERIAL_ORDER.indexOf(matKey)});
+  if(pouchOn) drawMesh(pouchVao,pouchCount,gl.TRIANGLES,{...common,uMode:1,uTint:new Float32Array([...M.slimeRGB,slimeAmt]),uDamage:damage,uIdeal:slimeOn?slimeAmt:0,uMat:MATERIAL_ORDER.indexOf(matKey)});
   gl.depthMask(true);gl.disable(gl.BLEND);
 }
 
@@ -314,28 +367,28 @@ function makeFloor(){
   gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,36,0);
   gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,36,12);
   gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,36,24);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,mesh.ebo);
   return floorVao;
 }
 
 function loop(now){
-  const dt=Math.min(0.033,(now-lastT)/1000);lastT=now;
+  const dt=Math.min(0.05,(now-lastT)/1000);lastT=now;
   fps=fps*0.9+(1/Math.max(dt,1e-4))*0.1;
   if(cage){
-    const contacts=[];
-    const c=contactForPointer(); if(c) contacts.push(c);
-    cage.step(dt,contacts);
-    skin();
+    frame++;
+    if(frame%2===1){
+      const contacts=[];
+      const c=contactForPointer(); if(c) contacts.push(c);
+      cage.step(dt*2,contacts);
+      skin();
+    }
     render();
-    // damage accumulation from sustained squeeze
-    if(pointer.down) { damage=Math.min(1,damage+dt*(0.08+pointer.squeeze*0.25)); }
+    if(pointer.down) damage=Math.min(1,damage+dt*(0.08+pointer.squeeze*0.25));
     else damage=Math.max(0,damage-dt*0.02);
     $('fps').textContent=`${Math.round(fps)} FPS`;
   }
   requestAnimationFrame(loop);
 }
 
-// events
 function setPointer(e){
   const r=canvas.getBoundingClientRect();
   const x=(e.clientX-r.left)/r.width, y=(e.clientY-r.top)/r.height;
@@ -363,7 +416,6 @@ canvas.addEventListener('contextmenu',e=>{e.preventDefault();dragCam=true;dragX=
 window.addEventListener('pointermove',e=>{if(dragCam){camera.yaw+=(e.clientX-dragX)*0.008;camera.pitch=Math.max(0.05,Math.min(1.35,camera.pitch+(e.clientY-dragY)*0.006));dragX=e.clientX;dragY=e.clientY;}});
 window.addEventListener('pointerup',()=>dragCam=false);
 
-// UI
 function bindUI(){
   document.querySelectorAll('[data-mat]').forEach(b=>b.onclick=()=>{
     matKey=b.dataset.mat;
@@ -382,7 +434,7 @@ function bindUI(){
 }
 
 function resize(){
-  const dpr=Math.min(window.devicePixelRatio||1,1.5);
+  const dpr=(Math.min(window.devicePixelRatio||1,1.5)>1.0)?1.0:Math.min(window.devicePixelRatio||1,1);
   const w=Math.round(canvas.clientWidth*dpr),h=Math.round(canvas.clientHeight*dpr);
   if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;makeSceneFbo(w,h);}
 }
@@ -395,7 +447,7 @@ function resize(){
   gl.activeTexture(gl.TEXTURE2);gl.uniform1i(gl.getUniformLocation(program,'uNormalTex'),2);
   gl.activeTexture(gl.TEXTURE3);gl.uniform1i(gl.getUniformLocation(program,'uScene'),3);
   await loadRig();
-  window.__app={get cage(){return cage},set pouchOn(v){pouchOn=v},set slimeOn(v){slimeOn=v},get damage(){return damage},set damage(v){damage=v},get pointer(){return pointer},set matKey(v){matKey=v},};
+  window.__app={get cage(){return cage},set pouchOn(v){pouchOn=v},set slimeOn(v){slimeOn=v},get damage(){return damage},set damage(v){damage=v},get pointer(){return pointer},set matKey(v){matKey=v},get camera(){return camera}};
   resize();window.addEventListener('resize',resize);
   bindUI();
   requestAnimationFrame(loop);
